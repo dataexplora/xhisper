@@ -18,7 +18,8 @@
 # - jq, curl, ffmpeg (processing)
 # - make to build, sudo make install to install
 
-[ -f "$HOME/.env" ] && source "$HOME/.env"
+XHISPER_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/xhisper/env"
+[ -f "$XHISPER_ENV" ] && source "$XHISPER_ENV"
 
 # Parse command-line arguments
 LOCAL_MODE=0
@@ -151,11 +152,13 @@ transcribe_timeout=120
 normalize_timeout=20
 record_stop_timeout=3
 
-# Transcription backend: 'groq' (remote) or 'local' (run local command)
+# Transcription backend: 'groq' (remote), 'local' (run local command), or 'elevenlabs' (ElevenLabs Scribe)
 transcribe_backend="groq"
 # Command to run for local transcription. Use '{file}' as placeholder for the audio file path.
 # Example: "/home/user/whisper.cpp/main -m /home/user/models/ggml-base.bin -f {file} -otxt 2>/dev/null | head -n 1"
 local_transcribe_cmd=""
+# ElevenLabs Scribe language code (ISO 639-3, e.g. "ell" for Greek). Empty = auto-detect.
+elevenlabs_language_code=""
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/xhisper/xhisperrc"
 
 if [ "${XHISPER_RETRY:-0}" = "1" ] || [ -n "${XHISPER_RETRY_FILE:-}" ]; then
@@ -191,6 +194,7 @@ if [ -f "$CONFIG_FILE" ]; then
       recording-target) recording_target="$value" ;;
       transcribe-backend) transcribe_backend="$value" ;;
       local-transcribe-cmd) local_transcribe_cmd="$value" ;;
+      elevenlabs-language-code) elevenlabs_language_code="$value" ;;
       llm-postprocess)
         value_lc=$(echo "$value" | tr '[:upper:]' '[:lower:]')
         case "$value_lc" in
@@ -443,6 +447,17 @@ sys.exit(1)
 PY
 }
 
+paste_bulk() {
+  local text="$1"
+  if [ "${XHISPER_NO_PASTE:-0}" = "1" ]; then
+    return 0
+  fi
+  press_wrap_key
+  echo -n "$text" | $CLIP_COPY
+  run_xhispertool paste
+  press_wrap_key
+}
+
 process_recording() {
   local keep_file="$1"
   local recording="$2"
@@ -453,12 +468,15 @@ process_recording() {
     return 1
   fi
 
-  normalized_recording=$(normalize_recording "$recording")
-  if [ "$normalized_recording" != "$recording" ]; then
-    if [ "$keep_file" -eq 0 ]; then
-      rm -f "$recording"
+  # Skip normalization for elevenlabs (API accepts any format)
+  if [ "$transcribe_backend" != "elevenlabs" ]; then
+    normalized_recording=$(normalize_recording "$recording")
+    if [ "$normalized_recording" != "$recording" ]; then
+      if [ "$keep_file" -eq 0 ]; then
+        rm -f "$recording"
+      fi
+      recording="$normalized_recording"
     fi
-    recording="$normalized_recording"
   fi
 
   if [ -f "$recording" ]; then
@@ -481,9 +499,11 @@ process_recording() {
     paste "(transcribing...)"
   fi
   TRANSCRIPTION=$(transcribe "$recording")
-  TRANSCRIPTION=$(postprocess_with_llm "$TRANSCRIPTION")
-  if [ -n "$TRANSCRIPTION" ]; then
-    TRANSCRIPTION=$(cleanup_transcription "$TRANSCRIPTION")
+  if [ "$transcribe_backend" != "elevenlabs" ]; then
+    TRANSCRIPTION=$(postprocess_with_llm "$TRANSCRIPTION")
+    if [ -n "$TRANSCRIPTION" ]; then
+      TRANSCRIPTION=$(cleanup_transcription "$TRANSCRIPTION")
+    fi
   fi
   if [ "$show_status_messages" -eq 1 ]; then
     delete_n_chars 17 # "(transcribing...)"
@@ -505,7 +525,7 @@ process_recording() {
   if [ "$keep_file" -eq 1 ] && [ "${XHISPER_RETRY_PASTE:-0}" != "1" ]; then
     echo -n "$TRANSCRIPTION" | $CLIP_COPY
   else
-    paste "$TRANSCRIPTION"
+    paste_bulk "$TRANSCRIPTION"
   fi
 
   if [ "$keep_file" -eq 0 ]; then
@@ -868,6 +888,22 @@ transcribe() {
       return
     fi
     transcription=$(echo "$cmd_output" | tr '\n' ' ' | sed 's/^ //; s/ $//')
+  elif [ "$transcribe_backend" = "elevenlabs" ]; then
+    local el_args=(-s -X POST "https://api.elevenlabs.io/v1/speech-to-text" \
+      -H "xi-api-key: $ELEVENLABS_API_KEY" \
+      -F "file=@$recording" \
+      -F "model_id=scribe_v2")
+    if [ -n "$elevenlabs_language_code" ]; then
+      el_args+=(-F "language_code=$elevenlabs_language_code")
+    fi
+    local el_response=""
+    if command -v timeout &>/dev/null; then
+      el_response=$(timeout "$transcribe_timeout" curl "${el_args[@]}" 2>>"$LOGFILE")
+    else
+      el_response=$(curl "${el_args[@]}" 2>>"$LOGFILE")
+    fi
+    echo "ElevenLabs response: $el_response" >> "$LOGFILE"
+    transcription=$(echo "$el_response" | jq -r '.text // empty')
   else
     transcription=$(curl -s -X POST "https://api.groq.com/openai/v1/audio/transcriptions" \
       -H "Authorization: Bearer $GROQ_API_KEY" \
@@ -878,8 +914,10 @@ transcribe() {
       | jq -r '.text' | sed 's/^ //') # Transcription always returns a leading space, so remove it via sed
   fi
 
-  transcription=$(dedupe_transcription "$transcription")
-  transcription=$(cleanup_transcription "$transcription")
+  if [ "$transcribe_backend" != "elevenlabs" ]; then
+    transcription=$(dedupe_transcription "$transcription")
+    transcription=$(cleanup_transcription "$transcription")
+  fi
 
   logging_end_and_write_to_logfile "Transcription" "$transcription" "$logging_start"
 

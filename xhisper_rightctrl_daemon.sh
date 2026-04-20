@@ -299,9 +299,8 @@ recording_watchdog() {
             last_ms=$(cat "$LAST_EVENT_FILE" 2>/dev/null || echo "$now_ms")
             delta_ms=$((now_ms - last_ms))
             if [ "$delta_ms" -ge "$((RECORD_STUCK_TIMEOUT * 1000))" ]; then
-                state=$(evtest --query "$KEYBOARD_DEVICE" EV_KEY KEY_RIGHTCTRL 2>/dev/null | tr -d '\r\n')
-                if [ "$state" = "0" ]; then
-                    echo "Right-ctrl state 0 (watchdog). Stopping..." >&2
+                if key_is_released; then
+                    echo "Right-ctrl released (watchdog). Stopping..." >&2
                     stop_recording
                     break
                 fi
@@ -331,14 +330,14 @@ start_watchdog() {
     echo $! > "$WATCHDOG_PID_FILE"
 }
 
-key_state() {
-    evtest --query "$KEYBOARD_DEVICE" EV_KEY KEY_RIGHTCTRL 2>/dev/null | tr -d '\r\n'
+key_is_released() {
+    # evtest --query returns exit code 0 when key is released, 10 when pressed
+    evtest --query "$KEYBOARD_DEVICE" EV_KEY KEY_RIGHTCTRL >/dev/null 2>&1
+    [ $? -eq 0 ]
 }
 
 clear_block_if_released() {
-    local state
-    state=$(key_state)
-    if [ "$state" = "0" ]; then
+    if key_is_released; then
         rm -f "$BLOCK_UNTIL_RELEASE_FILE" "$BLOCK_START_FILE"
     fi
 }
@@ -371,8 +370,7 @@ wait_for_release() {
             sleep "$(printf "0.%03d" "$RELEASE_POLL_MS")"
             continue
         fi
-        state=$(evtest --query "$KEYBOARD_DEVICE" EV_KEY KEY_RIGHTCTRL 2>/dev/null | tr -d '\r\n')
-        if [ "$state" = "0" ]; then
+        if key_is_released; then
             zero_count=$((zero_count + 1))
         else
             zero_count=0
