@@ -27,6 +27,9 @@ fi
 export XHISPER_STATUS_MESSAGES="${XHISPER_STATUS_MESSAGES:-0}"
 
 IS_RECORDING=0
+CONTINUOUS_MODE=0
+CONTINUOUS_FLAG="/tmp/xhisper_rightctrl_continuous"
+DOUBLE_TAP_MS="${XHISPER_DOUBLE_TAP_MS:-500}"
 RECORD_FLAG="/tmp/xhisper_rightctrl_recording"
 PROCESS_FLAG="/tmp/xhisper_rightctrl_processing"
 STOP_LOCK_DIR="/tmp/xhisper_rightctrl_stop.lock"
@@ -43,14 +46,15 @@ RELEASE_POLL_MS=50
 RELEASE_ZERO_COUNT=6
 PROCESSING_TIMEOUT="${XHISPER_PROCESSING_TIMEOUT:-180}"
 RELEASE_QUERY_GRACE_MS="${XHISPER_RELEASE_QUERY_GRACE_MS:-1200}"
-RECORD_MAX_SECONDS="${XHISPER_RECORD_MAX_SECONDS:-3600}"
+RECORD_MAX_SECONDS="${XHISPER_RECORD_MAX_SECONDS:-600}"
 RECORD_STUCK_TIMEOUT="${XHISPER_RECORD_STUCK_TIMEOUT:-12}"
 RECORD_START_GRACE="${XHISPER_RECORD_START_GRACE:-2}"
 NOTIFY_COOLDOWN_MS="${XHISPER_NOTIFY_COOLDOWN_MS:-2000}"
 BLOCK_COOLDOWN_MS="${XHISPER_BLOCK_COOLDOWN_MS:-500}"
 
 echo "xhisper right-ctrl daemon starting..." >&2
-echo "Hold right-ctrl to record" >&2
+echo "Hold right-ctrl to record (push-to-talk)" >&2
+echo "Double-tap right-ctrl for continuous mode" >&2
 echo "Release right-ctrl to stop and transcribe" >&2
 
 set_status() {
@@ -75,7 +79,7 @@ notify_user() {
 
 cleanup_flags() {
     stop_watchdog
-    rm -f "$RECORD_FLAG" "$PROCESS_FLAG" "$LAST_EVENT_FILE" "$RECORD_START_FILE" "$WATCHDOG_PID_FILE" "$RECORD_PID_FILE" "$NOTIFY_LAST_FILE" "$BLOCK_UNTIL_RELEASE_FILE" "$BLOCK_START_FILE"
+    rm -f "$RECORD_FLAG" "$PROCESS_FLAG" "$LAST_EVENT_FILE" "$RECORD_START_FILE" "$WATCHDOG_PID_FILE" "$RECORD_PID_FILE" "$NOTIFY_LAST_FILE" "$BLOCK_UNTIL_RELEASE_FILE" "$BLOCK_START_FILE" "$CONTINUOUS_FLAG"
     pkill -f "pw-record.*$RECORDING_FILE" 2>/dev/null || true
     rmdir "$STOP_LOCK_DIR" 2>/dev/null || true
 }
@@ -295,7 +299,8 @@ recording_watchdog() {
             fi
         fi
 
-        if [ -f "$LAST_EVENT_FILE" ]; then
+        # In continuous mode, key is released by design — skip stuck-key check.
+        if [ ! -f "$CONTINUOUS_FLAG" ] && [ -f "$LAST_EVENT_FILE" ]; then
             last_ms=$(cat "$LAST_EVENT_FILE" 2>/dev/null || echo "$now_ms")
             delta_ms=$((now_ms - last_ms))
             if [ "$delta_ms" -ge "$((RECORD_STUCK_TIMEOUT * 1000))" ]; then
@@ -385,6 +390,50 @@ wait_for_release() {
     done
 }
 
+PENDING_STOP_PID=""
+PRESS_START_MS=0
+
+start_xhisper_recording() {
+    echo "Starting xhisper recording..." >&2
+    touch "$RECORD_FLAG"
+    date +%s > "$RECORD_START_FILE"
+    IS_RECORDING=1
+    set_status "listening"
+    note_event
+    reset_stale_recording
+    "$XHISPER" >/dev/null 2>&1 &
+    start_watchdog
+    # Confirm recorder starts; otherwise abort.
+    for _ in $(seq 1 10); do
+        if pgrep -f "pw-record.*$RECORDING_FILE" >/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "Recording failed to start. Aborting..." >&2
+    abort_recording
+    return 1
+}
+
+cancel_pending_stop() {
+    if [ -n "$PENDING_STOP_PID" ] && kill -0 "$PENDING_STOP_PID" 2>/dev/null; then
+        kill "$PENDING_STOP_PID" 2>/dev/null || true
+        wait "$PENDING_STOP_PID" 2>/dev/null || true
+    fi
+    PENDING_STOP_PID=""
+}
+
+# Delayed stop: waits DOUBLE_TAP_MS, then stops if no second tap arrived.
+pending_stop() {
+    local delay_s
+    delay_s=$(awk "BEGIN {printf \"%.3f\", $DOUBLE_TAP_MS / 1000}")
+    sleep "$delay_s"
+    if [ -f "$RECORD_FLAG" ] && [ ! -f "$CONTINUOUS_FLAG" ]; then
+        echo "No second tap. Stopping (push-to-talk)..." >&2
+        stop_recording
+    fi
+}
+
 # Stream events from evtest (line-buffered) and parse directly
 stdbuf -oL -eL evtest "$KEYBOARD_DEVICE" 2>&1 \
   | while IFS= read -r line; do
@@ -407,30 +456,34 @@ stdbuf -oL -eL evtest "$KEYBOARD_DEVICE" 2>&1 \
             notify_user "Release right-ctrl first..."
             continue
         fi
-        if [ ! -f "$RECORD_FLAG" ]; then
-            echo "Right-ctrl pressed. Starting xhisper..." >&2
-            touch "$RECORD_FLAG"
-            date +%s > "$RECORD_START_FILE"
-            IS_RECORDING=1
-            set_status "listening"
+
+        PRESS_START_MS=$(date +%s%3N)
+
+        # Currently recording in continuous mode → stop
+        if [ -f "$RECORD_FLAG" ] && [ -f "$CONTINUOUS_FLAG" ]; then
+            echo "Tap in continuous mode. Stopping..." >&2
+            IS_RECORDING=0
+            rm -f "$CONTINUOUS_FLAG"
             note_event
-            reset_stale_recording
-            # Start recording without blocking event loop
-            "$XHISPER" >/dev/null 2>&1 &
-            wait_for_release &
-            start_watchdog
-            # Confirm recorder starts; otherwise abort without processing.
-            for _ in $(seq 1 10); do
-                if pgrep -f "pw-record.*$RECORDING_FILE" >/dev/null; then
-                    break
-                fi
-                sleep 0.1
-            done
-            if ! pgrep -f "pw-record.*$RECORDING_FILE" >/dev/null; then
-                echo "Recording failed to start. Aborting..." >&2
-                abort_recording
-            fi
+            stop_recording
+            touch "$BLOCK_UNTIL_RELEASE_FILE"
+            date +%s%3N > "$BLOCK_START_FILE"
+            continue
         fi
+
+        # Currently recording + pending stop → second tap = continuous mode
+        if [ -f "$RECORD_FLAG" ] && [ -n "$PENDING_STOP_PID" ]; then
+            cancel_pending_stop
+            echo "Double-tap detected. Continuous mode." >&2
+            touch "$CONTINUOUS_FLAG"
+            continue
+        fi
+
+        # Not recording → start
+        if [ ! -f "$RECORD_FLAG" ]; then
+            start_xhisper_recording
+        fi
+
     elif echo "$line" | grep -q "value 2"; then  # Key repeat
         if [ -f "$RECORD_FLAG" ]; then
             note_event
@@ -448,11 +501,24 @@ stdbuf -oL -eL evtest "$KEYBOARD_DEVICE" 2>&1 \
             rm -f "$BLOCK_UNTIL_RELEASE_FILE" "$BLOCK_START_FILE"
             continue
         fi
+        # In continuous mode → ignore release
+        if [ -f "$CONTINUOUS_FLAG" ]; then
+            continue
+        fi
         if [ -f "$RECORD_FLAG" ]; then
-            echo "Right-ctrl released. Stopping..." >&2
-            IS_RECORDING=0
             note_event
-            stop_recording
+            held_ms=$(($(date +%s%3N) - PRESS_START_MS))
+            if [ "$held_ms" -gt "$DOUBLE_TAP_MS" ]; then
+                # Long hold → stop immediately (push-to-talk)
+                echo "Right-ctrl released (held ${held_ms}ms). Stopping..." >&2
+                IS_RECORDING=0
+                stop_recording
+            else
+                # Quick tap → wait for possible second tap
+                echo "Quick tap (${held_ms}ms). Waiting for double-tap..." >&2
+                pending_stop &
+                PENDING_STOP_PID=$!
+            fi
         fi
     fi
 done

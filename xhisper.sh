@@ -159,6 +159,8 @@ transcribe_backend="groq"
 local_transcribe_cmd=""
 # ElevenLabs Scribe language code (ISO 639-3, e.g. "ell" for Greek). Empty = auto-detect.
 elevenlabs_language_code=""
+# Chunk recordings longer than this (seconds) into parallel API calls. 0 = disabled.
+elevenlabs_chunk_threshold=60
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/xhisper/xhisperrc"
 
 if [ "${XHISPER_RETRY:-0}" = "1" ] || [ -n "${XHISPER_RETRY_FILE:-}" ]; then
@@ -195,6 +197,7 @@ if [ -f "$CONFIG_FILE" ]; then
       transcribe-backend) transcribe_backend="$value" ;;
       local-transcribe-cmd) local_transcribe_cmd="$value" ;;
       elevenlabs-language-code) elevenlabs_language_code="$value" ;;
+      elevenlabs-chunk-threshold) elevenlabs_chunk_threshold="$value" ;;
       llm-postprocess)
         value_lc=$(echo "$value" | tr '[:upper:]' '[:lower:]')
         case "$value_lc" in
@@ -889,21 +892,77 @@ transcribe() {
     fi
     transcription=$(echo "$cmd_output" | tr '\n' ' ' | sed 's/^ //; s/ $//')
   elif [ "$transcribe_backend" = "elevenlabs" ]; then
-    local el_args=(-s -X POST "https://api.elevenlabs.io/v1/speech-to-text" \
-      -H "xi-api-key: $ELEVENLABS_API_KEY" \
-      -F "file=@$recording" \
-      -F "model_id=scribe_v2")
-    if [ -n "$elevenlabs_language_code" ]; then
-      el_args+=(-F "language_code=$elevenlabs_language_code")
-    fi
-    local el_response=""
-    if command -v timeout &>/dev/null; then
-      el_response=$(timeout "$transcribe_timeout" curl "${el_args[@]}" 2>>"$LOGFILE")
+    local duration
+    duration=$(get_duration "$recording")
+    duration=${duration%.*} # truncate to integer
+    duration=${duration:-0}
+
+    if [ "$duration" -gt "$elevenlabs_chunk_threshold" ] 2>/dev/null; then
+      # Split into chunks and transcribe in parallel
+      local chunk_dir
+      chunk_dir=$(mktemp -d /tmp/xhisper_chunks.XXXXXX)
+      ffmpeg -i "$recording" -f segment -segment_time "$elevenlabs_chunk_threshold" \
+        -c copy -reset_timestamps 1 "$chunk_dir/chunk_%03d.wav" >>"$LOGFILE" 2>&1
+
+      local chunk_files=("$chunk_dir"/chunk_*.wav)
+      local num_chunks=${#chunk_files[@]}
+      echo "Chunked $duration s recording into $num_chunks chunks" >> "$LOGFILE"
+
+      # Fire all API calls in parallel
+      local pids=()
+      for i in "${!chunk_files[@]}"; do
+        local cf="${chunk_files[$i]}"
+        local rf="$chunk_dir/result_$(printf '%03d' "$i")"
+        (
+          local args=(-s -X POST "https://api.elevenlabs.io/v1/speech-to-text" \
+            -H "xi-api-key: $ELEVENLABS_API_KEY" \
+            -F "file=@$cf" \
+            -F "model_id=scribe_v2")
+          if [ -n "$elevenlabs_language_code" ]; then
+            args+=(-F "language_code=$elevenlabs_language_code")
+          fi
+          local resp
+          resp=$(curl "${args[@]}" 2>/dev/null)
+          echo "$resp" | jq -r '.text // empty' > "$rf"
+        ) &
+        pids+=($!)
+      done
+
+      # Wait for all
+      for pid in "${pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+      done
+
+      # Concatenate results in order
+      transcription=""
+      for i in "${!chunk_files[@]}"; do
+        local rf="$chunk_dir/result_$(printf '%03d' "$i")"
+        local chunk_text
+        chunk_text=$(cat "$rf" 2>/dev/null || true)
+        if [ -n "$chunk_text" ]; then
+          [ -n "$transcription" ] && transcription="$transcription $chunk_text" || transcription="$chunk_text"
+        fi
+      done
+      rm -rf "$chunk_dir"
+      echo "Chunked transcription result: $transcription" >> "$LOGFILE"
     else
-      el_response=$(curl "${el_args[@]}" 2>>"$LOGFILE")
+      # Single request for short recordings
+      local el_args=(-s -X POST "https://api.elevenlabs.io/v1/speech-to-text" \
+        -H "xi-api-key: $ELEVENLABS_API_KEY" \
+        -F "file=@$recording" \
+        -F "model_id=scribe_v2")
+      if [ -n "$elevenlabs_language_code" ]; then
+        el_args+=(-F "language_code=$elevenlabs_language_code")
+      fi
+      local el_response=""
+      if command -v timeout &>/dev/null; then
+        el_response=$(timeout "$transcribe_timeout" curl "${el_args[@]}" 2>>"$LOGFILE")
+      else
+        el_response=$(curl "${el_args[@]}" 2>>"$LOGFILE")
+      fi
+      echo "ElevenLabs response: $el_response" >> "$LOGFILE"
+      transcription=$(echo "$el_response" | jq -r '.text // empty')
     fi
-    echo "ElevenLabs response: $el_response" >> "$LOGFILE"
-    transcription=$(echo "$el_response" | jq -r '.text // empty')
   else
     transcription=$(curl -s -X POST "https://api.groq.com/openai/v1/audio/transcriptions" \
       -H "Authorization: Bearer $GROQ_API_KEY" \
