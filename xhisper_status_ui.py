@@ -139,6 +139,25 @@ def retry_transcribe():
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+LAST_TRANSCRIPTION = "/tmp/xhisper_last_transcription.txt"
+
+
+def copy_last_transcription():
+    if not os.path.exists(LAST_TRANSCRIPTION):
+        return
+    with open(LAST_TRANSCRIPTION, "r", encoding="utf-8") as f:
+        text = f.read()
+    if not text:
+        return
+    try:
+        subprocess.run(["wl-copy", text], check=True, timeout=5)
+    except Exception:
+        try:
+            subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=True, timeout=5)
+        except Exception:
+            pass
+
+
 def open_audio():
     if not os.path.exists(LAST_WAV):
         return
@@ -161,7 +180,10 @@ btn_frame = tk.Frame(container, bg="#2b2b2b")
 btn_frame.pack(side=tk.TOP, fill=tk.X, padx=10, pady=(0, 8))
 
 retry_btn = tk.Button(btn_frame, text="Retry", command=retry_transcribe, bg="#3d3d3d", fg="#ffffff")
-retry_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 6))
+retry_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+
+copy_btn = tk.Button(btn_frame, text="Copy last", command=copy_last_transcription, bg="#3d3d3d", fg="#ffffff")
+copy_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
 
 open_btn = tk.Button(btn_frame, text="Open audio", command=open_audio, bg="#3d3d3d", fg="#ffffff")
 open_btn.pack(side=tk.LEFT, expand=True, fill=tk.X)

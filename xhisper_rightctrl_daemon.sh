@@ -88,9 +88,10 @@ trap 'set_status "idle"; cleanup_flags' EXIT
 
 # Find a readable keyboard event device.
 # Preference order:
-# 1) Name contains "keyboard" and handlers include kbd
-# 2) Any handler with kbd
-# 3) Any readable event device
+# 1) Name contains "keyboard", handlers have kbd+leds (real keyboard with LEDs)
+# 2) Name contains "keyboard", handlers have kbd (but no consumer/system/button)
+# 3) Handlers have kbd+leds (unnamed keyboard)
+# 4) Any readable event device
 find_keyboard_device() {
     local device
     local candidates
@@ -116,30 +117,34 @@ find_keyboard_device() {
         }
     ' /proc/bus/input/devices)
 
+    # 1) keyboard name + leds (strongest signal: real physical keyboard)
     device=$(echo "$candidates" | awk -F'\t' '
         BEGIN {IGNORECASE=1}
-        $1 ~ /keyboard/ && $1 !~ /(button|power|sleep|consumer|system)/ {
+        $1 ~ /keyboard/ && $1 !~ /(button|power|sleep|consumer|system|xhisper|ydotool)/ && $2 ~ /leds/ {
             if (match($2, /event[0-9]+/)) { print substr($2, RSTART, RLENGTH); exit }
         }
     ')
+    if [ -n "$device" ]; then echo "/dev/input/$device"; return 0; fi
 
-    if [ -n "$device" ]; then
-        echo "/dev/input/$device"
-        return 0
-    fi
-
+    # 2) keyboard name + kbd (no consumer/system/virtual)
     device=$(echo "$candidates" | awk -F'\t' '
         BEGIN {IGNORECASE=1}
-        $1 !~ /(button|power|sleep|consumer|system)/ {
+        $1 ~ /keyboard/ && $1 !~ /(button|power|sleep|consumer|system|xhisper|ydotool)/ {
             if (match($2, /event[0-9]+/)) { print substr($2, RSTART, RLENGTH); exit }
         }
     ')
+    if [ -n "$device" ]; then echo "/dev/input/$device"; return 0; fi
 
-    if [ -n "$device" ]; then
-        echo "/dev/input/$device"
-        return 0
-    fi
+    # 3) any kbd+leds device (not virtual)
+    device=$(echo "$candidates" | awk -F'\t' '
+        BEGIN {IGNORECASE=1}
+        $1 !~ /(button|power|sleep|consumer|system|xhisper|ydotool|video|pc speaker|hotkey)/ && $2 ~ /leds/ {
+            if (match($2, /event[0-9]+/)) { print substr($2, RSTART, RLENGTH); exit }
+        }
+    ')
+    if [ -n "$device" ]; then echo "/dev/input/$device"; return 0; fi
 
+    # 4) fallback: first readable event device
     for device in /dev/input/event*; do
         [ -r "$device" ] || continue
         echo "$device"

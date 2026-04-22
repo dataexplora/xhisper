@@ -37,6 +37,23 @@ for arg in "$@"; do
       fi
       exit 0
       ;;
+    --last)
+      if [ -f "/tmp/xhisper_last_transcription.txt" ]; then
+        cat /tmp/xhisper_last_transcription.txt
+      else
+        echo "No previous transcription found" >&2
+      fi
+      exit 0
+      ;;
+    --last-copy)
+      if [ -f "/tmp/xhisper_last_transcription.txt" ]; then
+        cat /tmp/xhisper_last_transcription.txt | wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null
+        echo "Copied to clipboard"
+      else
+        echo "No previous transcription found" >&2
+      fi
+      exit 0
+      ;;
     --leftalt|--rightalt|--leftctrl|--rightctrl|--leftshift|--rightshift|--super)
       if [ -n "$WRAP_KEY" ]; then
         echo "Error: Multiple wrap keys not yet supported" >&2
@@ -46,7 +63,7 @@ for arg in "$@"; do
       ;;
     *)
       echo "Error: Unknown option '$arg'" >&2
-      echo "Usage: xhisper [--local] [--log] [--leftalt|--rightalt|--leftctrl|--rightctrl|--leftshift|--rightshift|--super]" >&2
+      echo "Usage: xhisper [--local] [--log] [--last] [--last-copy] [--leftalt|...]" >&2
       exit 1
       ;;
   esac
@@ -115,6 +132,7 @@ release_state_lock() {
 
 RECORDING="/tmp/xhisper.wav"
 LAST_RECORDING="/tmp/xhisper_last.wav"
+LAST_TRANSCRIPTION="/tmp/xhisper_last_transcription.txt"
 RECORD_PID_FILE="/tmp/xhisper_recording.pid"
 LOGFILE="/tmp/xhisper.log"
 PROCESS_PATTERN="pw-record.*$RECORDING"
@@ -524,6 +542,9 @@ process_recording() {
   if [ "$post_transcribe_delay" != "0" ]; then
     sleep "$post_transcribe_delay"
   fi
+
+  # Save transcription for recovery (xhisper --last / --last-copy)
+  printf '%s' "$TRANSCRIPTION" > "$LAST_TRANSCRIPTION" 2>/dev/null || true
 
   if [ "$keep_file" -eq 1 ] && [ "${XHISPER_RETRY_PASTE:-0}" != "1" ]; then
     echo -n "$TRANSCRIPTION" | $CLIP_COPY
