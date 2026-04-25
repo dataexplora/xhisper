@@ -1,0 +1,3 @@
+- [user_profile.md](user_profile.md) — User's dev background, platform experience, Mac available
+- [project_macos_port.md](project_macos_port.md) — macOS port: native Swift app, dev on Mac, branch macOS
+- [feedback_no_coauthor.md](feedback_no_coauthor.md) — Never add Co-Authored-By or AI attribution to commits
