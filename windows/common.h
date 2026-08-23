@@ -62,6 +62,7 @@ typedef struct {
     int     show_bar;               /* floating bar visible */
 
     char    elevenlabs_key[256];    /* secrets kept as UTF-8/ASCII */
+    char    elevenlabs_key2[256];   /* optional secondary key for failover */
     char    groq_key[256];
 } Config;
 
@@ -74,6 +75,7 @@ typedef struct {
     Config    cfg;
     volatile LONG state;            /* AppStateEnum */
     volatile LONG level;            /* 0..100 current audio peak */
+    volatile LONG el_active;        /* which ElevenLabs key is current primary: 0 or 1 */
 
     HANDLE    hAudioThread;
     volatile LONG audioStop;
@@ -88,6 +90,7 @@ typedef struct {
     wchar_t   wavPath[MAX_PATH];
     wchar_t   lastTextFile[MAX_PATH];
     wchar_t   logFile[MAX_PATH];
+    wchar_t   keyStateFile[MAX_PATH]; /* persists el_active across restarts */
     wchar_t   exePath[MAX_PATH];
 } App;
 

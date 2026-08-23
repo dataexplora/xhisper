@@ -9,4 +9,7 @@
  * state; leaves final IDLE transition to the caller. */
 void transcribe_and_type(void);
 
+/* Load the persisted active-key index (el_active) at startup. */
+void keystate_load(void);
+
 #endif

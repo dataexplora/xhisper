@@ -49,6 +49,9 @@ static const char *DEFAULT_ENV =
     "# xhisper secrets - keep this file private.\r\n"
     "# Get a key at https://elevenlabs.io  (Profile -> API Keys)\r\n"
     "ELEVENLABS_API_KEY=\r\n"
+    "# Optional secondary key. If the active key's request fails, xhisper retries\r\n"
+    "# with the other key and that one becomes the active key until it fails too.\r\n"
+    "ELEVENLABS_API_KEY_2=\r\n"
     "# Optional, only if transcribe-backend is groq:\r\n"
     "GROQ_API_KEY=\r\n";
 
@@ -198,6 +201,8 @@ static void parse_lines(char *buf, char sep, Config *cfg, int is_env)
         if (!key[0]) continue;
         if (is_env) {
             if (_stricmp(key,"ELEVENLABS_API_KEY")==0) strncpy_s(cfg->elevenlabs_key,256,val,_TRUNCATE);
+            else if (_stricmp(key,"ELEVENLABS_API_KEY_2")==0 ||
+                     _stricmp(key,"ELEVENLABS_API_KEY_SECONDARY")==0) strncpy_s(cfg->elevenlabs_key2,256,val,_TRUNCATE);
             else if (_stricmp(key,"GROQ_API_KEY")==0)  strncpy_s(cfg->groq_key,256,val,_TRUNCATE);
         } else {
             apply_kv(cfg, key, val);
@@ -227,6 +232,9 @@ void config_init_paths(void)
     swprintf_s(a->wavPath, MAX_PATH, L"%s\\rec.wav", a->tmpDir);
     swprintf_s(a->lastTextFile, MAX_PATH, L"%s\\last.txt", a->tmpDir);
     swprintf_s(a->logFile, MAX_PATH, L"%s\\xhisper.log", a->tmpDir);
+    /* keystate lives in cfgDir (durable across reboots); the watcher ignores it
+     * because it only reacts to files named xhisperrc / env. */
+    swprintf_s(a->keyStateFile, MAX_PATH, L"%s\\keystate", a->cfgDir);
 
     /* seed default config/env on first run */
     if (GetFileAttributesW(a->cfgFile) == INVALID_FILE_ATTRIBUTES)
@@ -251,6 +259,11 @@ void config_load(void)
         if (GetEnvironmentVariableA("ELEVENLABS_API_KEY", buf, sizeof(buf)))
             strncpy_s(c.elevenlabs_key, 256, buf, _TRUNCATE);
     }
+    if (!c.elevenlabs_key2[0]) {
+        char buf[256];
+        if (GetEnvironmentVariableA("ELEVENLABS_API_KEY_2", buf, sizeof(buf)))
+            strncpy_s(c.elevenlabs_key2, 256, buf, _TRUNCATE);
+    }
     if (!c.groq_key[0]) {
         char buf[256];
         if (GetEnvironmentVariableA("GROQ_API_KEY", buf, sizeof(buf)))
@@ -258,7 +271,8 @@ void config_load(void)
     }
 
     g_app.cfg = c;
-    xh_log("config loaded: backend=%ls hotkey_mods=%u vk=%u chunk=%d bar=%d key=%s",
+    xh_log("config loaded: backend=%ls hotkey_mods=%u vk=%u chunk=%d bar=%d key=%s key2=%s",
            c.backend, c.hotkey_mods, c.hotkey_vk, c.chunk_threshold, c.show_bar,
-           c.elevenlabs_key[0] ? "set" : "MISSING");
+           c.elevenlabs_key[0] ? "set" : "MISSING",
+           c.elevenlabs_key2[0] ? "set" : "none");
 }

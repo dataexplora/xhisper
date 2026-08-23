@@ -40,6 +40,7 @@ This produces `xhisper.exe` in place. (The script auto-locates `vcvars64.bat`.)
    `%APPDATA%\xhisper\env`:
    ```
    ELEVENLABS_API_KEY=sk_your_key_here
+   ELEVENLABS_API_KEY_2=sk_optional_backup_key
    ```
    Save — it's picked up immediately (or use tray → *Reload config*).
 3. Optional, from the tray menu:
@@ -78,6 +79,17 @@ See `xhisperrc.default` for all keys. Notable ones:
 | `hotkey` | e.g. `ctrl+alt+space`, `win+shift+d`, `f9`. |
 | `typing-mode` | `unicode` (SendInput) or `paste` (clipboard Ctrl+V). |
 | `show-bar` | `1`/`0` for the floating bar. |
+
+### API key failover
+
+Set both `ELEVENLABS_API_KEY` and `ELEVENLABS_API_KEY_2` to enable failover. xhisper
+uses one key at a time (the "active" key). If the active key's request fails
+(network error or non-2xx response, e.g. an invalid-key or quota error), it
+immediately retries the transcription with the other key — and that other key
+becomes the active key from then on, until *it* fails, at which point it switches
+back. The active key is persisted in `%APPDATA%\xhisper\keystate`, so the choice
+survives restarts. A silent take (no speech) is not a failure and never switches
+keys. Switches are recorded in the log.
 
 Runtime files (log, last transcription, temp wav) live in `%TEMP%\xhisper\`.
 `%TEMP%\xhisper\xhisper.log` is the place to look when something misbehaves.

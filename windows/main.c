@@ -1,6 +1,7 @@
 #include "common.h"
 #include "config.h"
 #include "system.h"
+#include "transcribe.h"
 #include "ui.h"
 
 App g_app;
@@ -34,6 +35,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, PWSTR cmdLine, int nShow)
     }
 
     config_load();
+    keystate_load();
 
     if (!ui_init(hInst)) {
         MessageBoxW(NULL, L"Failed to initialize xhisper UI. See xhisper.log.",

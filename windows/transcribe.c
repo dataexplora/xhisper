@@ -126,11 +126,16 @@ static char *json_extract_text(const char *json)
 }
 
 /* ---------- WinHTTP multipart POST ---------- */
+/* okOut (optional): set to 1 if a 2xx response was received, else 0. Return
+ * value is the extracted transcription text (may be NULL/empty). A NULL return
+ * with *okOut==0 means the request itself failed (network / non-2xx). */
 static char *http_post_multipart(const wchar_t *host, const wchar_t *path,
                                  const wchar_t *extraHeaders,
                                  FormField *fields, int nfields,
-                                 const BYTE *wav, size_t wavLen, int timeoutSec)
+                                 const BYTE *wav, size_t wavLen, int timeoutSec,
+                                 int *okOut)
 {
+    if (okOut) *okOut = 0;
     Buf body = {0};
     for (int i = 0; i < nfields; i++) {
         if (!fields[i].value || !fields[i].value[0]) continue;
@@ -189,6 +194,7 @@ static char *http_post_multipart(const wchar_t *host, const wchar_t *path,
         char z = 0; buf_add(&resp, &z, 1);
 
         if (code >= 200 && code < 300) {
+            if (okOut) *okOut = 1;
             result = json_extract_text((char *)resp.p);
         } else {
             xh_log("transcribe: HTTP %lu body=%.400s", code, resp.p ? (char*)resp.p : "");
@@ -205,9 +211,12 @@ static char *http_post_multipart(const wchar_t *host, const wchar_t *path,
     return result;
 }
 
-/* Transcribe one PCM range via the configured backend. Caller frees result. */
-static char *transcribe_pcm(const int16_t *pcm, size_t count, int rate)
+/* Transcribe one PCM range via the configured backend using the given
+ * ElevenLabs key (ignored for groq). *ok set to request success. Caller frees. */
+static char *transcribe_pcm(const int16_t *pcm, size_t count, int rate,
+                            const char *elKey, int *ok)
 {
+    if (ok) *ok = 0;
     size_t wavLen = 0;
     BYTE *wav = build_wav(pcm, count, rate, &wavLen);
     if (!wav) return NULL;
@@ -218,16 +227,16 @@ static char *transcribe_pcm(const int16_t *pcm, size_t count, int rate)
         swprintf_s(hdr, 512, L"Authorization: Bearer %S", g_app.cfg.groq_key);
         FormField f[1] = { { "model", "whisper-large-v3-turbo" } };
         text = http_post_multipart(L"api.groq.com", L"/openai/v1/audio/transcriptions",
-                                   hdr, f, 1, wav, wavLen, g_app.cfg.transcribe_timeout);
+                                   hdr, f, 1, wav, wavLen, g_app.cfg.transcribe_timeout, ok);
     } else {
         wchar_t hdr[512];
-        swprintf_s(hdr, 512, L"xi-api-key: %S", g_app.cfg.elevenlabs_key);
+        swprintf_s(hdr, 512, L"xi-api-key: %S", elKey ? elKey : "");
         char lang[16] = {0};
         WideCharToMultiByte(CP_UTF8, 0, g_app.cfg.elevenlabs_language, -1, lang, sizeof(lang), NULL, NULL);
         FormField f[2] = { { "model_id", "scribe_v2" }, { "language_code", lang } };
         int nf = lang[0] ? 2 : 1;
         text = http_post_multipart(L"api.elevenlabs.io", L"/v1/speech-to-text",
-                                   hdr, f, nf, wav, wavLen, g_app.cfg.transcribe_timeout);
+                                   hdr, f, nf, wav, wavLen, g_app.cfg.transcribe_timeout, ok);
     }
     free(wav);
     return text;
@@ -235,35 +244,40 @@ static char *transcribe_pcm(const int16_t *pcm, size_t count, int rate)
 
 /* ---------- parallel chunking ---------- */
 typedef struct {
-    const int16_t *pcm; size_t start, count; int rate; char *text;
+    const int16_t *pcm; size_t start, count; int rate;
+    const char *elKey; char *text; int ok;
 } ChunkJob;
 
 static DWORD WINAPI chunk_thread(LPVOID param)
 {
     ChunkJob *j = (ChunkJob *)param;
-    j->text = transcribe_pcm(j->pcm + j->start, j->count, j->rate);
+    j->text = transcribe_pcm(j->pcm + j->start, j->count, j->rate, j->elKey, &j->ok);
     return 0;
 }
 
-static char *transcribe_full(const int16_t *pcm, size_t count, int rate)
+/* Transcribe the whole recording with one key. *ok = 1 if any request succeeded. */
+static char *transcribe_full(const int16_t *pcm, size_t count, int rate,
+                             const char *elKey, int *ok)
 {
+    if (ok) *ok = 0;
     int thr = g_app.cfg.chunk_threshold;
     size_t chunkSamples = (thr > 0) ? (size_t)thr * rate : 0;
 
     if (chunkSamples == 0 || count <= chunkSamples) {
-        return transcribe_pcm(pcm, count, rate);
+        return transcribe_pcm(pcm, count, rate, elKey, ok);
     }
 
     size_t nchunks = (count + chunkSamples - 1) / chunkSamples;
     if (nchunks > 64) nchunks = 64; /* sanity cap */
     ChunkJob *jobs = (ChunkJob *)calloc(nchunks, sizeof(ChunkJob));
     HANDLE *threads = (HANDLE *)calloc(nchunks, sizeof(HANDLE));
-    if (!jobs || !threads) { free(jobs); free(threads); return transcribe_pcm(pcm, count, rate); }
+    if (!jobs || !threads) { free(jobs); free(threads); return transcribe_pcm(pcm, count, rate, elKey, ok); }
 
     for (size_t i = 0; i < nchunks; i++) {
         size_t start = i * chunkSamples;
         size_t cnt = (start + chunkSamples <= count) ? chunkSamples : (count - start);
         jobs[i].pcm = pcm; jobs[i].start = start; jobs[i].count = cnt; jobs[i].rate = rate;
+        jobs[i].elKey = elKey;
         threads[i] = CreateThread(NULL, 0, chunk_thread, &jobs[i], 0, NULL);
         if (!threads[i]) { chunk_thread(&jobs[i]); } /* fallback: run inline */
     }
@@ -271,13 +285,16 @@ static char *transcribe_full(const int16_t *pcm, size_t count, int rate)
         if (threads[i]) { WaitForSingleObject(threads[i], INFINITE); CloseHandle(threads[i]); }
 
     Buf out = {0};
+    int anyOk = 0;
     for (size_t i = 0; i < nchunks; i++) {
+        if (jobs[i].ok) anyOk = 1;
         if (jobs[i].text && jobs[i].text[0]) {
             if (out.len) buf_str(&out, " ");
             buf_str(&out, jobs[i].text);
         }
         free(jobs[i].text);
     }
+    if (ok) *ok = anyOk;
     char z = 0; buf_add(&out, &z, 1);
     free(jobs); free(threads);
     xh_log("transcribe: %zu chunks combined", nchunks);
@@ -292,6 +309,67 @@ static void save_last(const char *utf8)
     DWORD wrote = 0;
     WriteFile(h, utf8, (DWORD)strlen(utf8), &wrote, NULL);
     CloseHandle(h);
+}
+
+/* ---------- ElevenLabs key failover ---------- */
+void keystate_load(void)
+{
+    g_app.el_active = 0;
+    HANDLE h = CreateFileW(g_app.keyStateFile, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char c = 0; DWORD got = 0;
+    if (ReadFile(h, &c, 1, &got, NULL) && got == 1 && c == '1')
+        InterlockedExchange(&g_app.el_active, 1);
+    CloseHandle(h);
+}
+
+static void keystate_save(int idx)
+{
+    HANDLE h = CreateFileW(g_app.keyStateFile, GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char c = idx ? '1' : '0'; DWORD wrote = 0;
+    WriteFile(h, &c, 1, &wrote, NULL);
+    CloseHandle(h);
+}
+
+/* Run transcription with ElevenLabs key failover. If the active key's request
+ * fails and a secondary key exists, flip the active key (persisted) and retry
+ * once with the other; the other stays primary until it fails in turn. */
+static char *transcribe_dispatch(const int16_t *pcm, size_t count, int rate)
+{
+    if (_wcsicmp(g_app.cfg.backend, L"groq") == 0) {
+        int ok = 0;
+        return transcribe_full(pcm, count, rate, NULL, &ok);
+    }
+
+    const char *keys[2] = { g_app.cfg.elevenlabs_key, g_app.cfg.elevenlabs_key2 };
+    int active = (int)InterlockedCompareExchange(&g_app.el_active, 0, 0);
+    if (active != 0 && active != 1) active = 0;
+    /* If the active slot is empty but the other isn't, use the other. */
+    if (!keys[active][0] && keys[1 - active][0]) active = 1 - active;
+
+    int haveSecond = keys[1 - active][0] != 0;
+
+    int ok = 0;
+    char *text = transcribe_full(pcm, count, rate, keys[active], &ok);
+    if (ok || !haveSecond) {
+        if (!ok) xh_log("transcribe: key %d failed, no other key to try", active + 1);
+        return text;
+    }
+
+    /* Active key failed and a secondary exists: switch and retry. */
+    free(text);
+    int other = 1 - active;
+    InterlockedExchange(&g_app.el_active, other);
+    keystate_save(other);
+    xh_log("transcribe: key %d failed -> switched to key %d (now primary)", active + 1, other + 1);
+
+    int ok2 = 0;
+    char *text2 = transcribe_full(pcm, count, rate, keys[other], &ok2);
+    if (!ok2) xh_log("transcribe: key %d also failed", other + 1);
+    return text2;
 }
 
 void transcribe_and_type(void)
@@ -309,8 +387,8 @@ void transcribe_and_type(void)
     }
 
     if ((g_app.cfg.backend[0]==0 || _wcsicmp(g_app.cfg.backend,L"elevenlabs")==0)
-        && !g_app.cfg.elevenlabs_key[0]) {
-        xh_log("transcribe: ELEVENLABS_API_KEY missing");
+        && !g_app.cfg.elevenlabs_key[0] && !g_app.cfg.elevenlabs_key2[0]) {
+        xh_log("transcribe: no ElevenLabs API key configured");
         return;
     }
     if (_wcsicmp(g_app.cfg.backend, L"groq") == 0 && !g_app.cfg.groq_key[0]) {
@@ -323,7 +401,7 @@ void transcribe_and_type(void)
     double secs = (double)count / (double)rate;
     xh_log("transcribe: %.1f s of audio (%.1f dBFS)", secs, dbfs);
 
-    char *text = transcribe_full(pcm, count, rate);
+    char *text = transcribe_dispatch(pcm, count, rate);
     if (!text || !text[0]) { free(text); xh_log("transcribe: no text"); return; }
 
     /* trim leading/trailing whitespace */
