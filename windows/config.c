@@ -39,10 +39,12 @@ static const char *DEFAULT_XHISPERRC =
     "# Tap window (ms) for detecting a double-tap / latch.\r\n"
     "double-tap-ms : 500\r\n"
     "\r\n"
-    "# Typing method: unicode (SendInput, recommended) | paste (clipboard Ctrl+V).\r\n"
-    "typing-mode : unicode\r\n"
+    "# Typing method: paste (clipboard Ctrl+V, recommended - reliable for any\r\n"
+    "# language) | unicode (per-character SendInput; needed for terminals that\r\n"
+    "# don't accept Ctrl+V, but can garble fast non-Latin text).\r\n"
+    "typing-mode : paste\r\n"
     "\r\n"
-    "# Delay in ms between injected characters (unicode mode). 0 = fastest.\r\n"
+    "# Delay in ms between injected characters (unicode mode only). 0 = fastest.\r\n"
     "type-char-delay : 0\r\n"
     "\r\n"
     "# Extra delay in ms before typing the result (lets focus settle).\r\n"
@@ -72,7 +74,7 @@ void config_defaults(Config *cfg)
     cfg->recording_target[0] = 0;
     cfg->ptt_vk = VK_RCONTROL;
     cfg->double_tap_ms = 500;
-    cfg->typing_paste = 0;
+    cfg->typing_paste = 1;   /* clipboard paste is the reliable default */
     cfg->type_char_delay_ms = 0;
     cfg->post_transcribe_delay_ms = 0;
     cfg->show_bar = 1;

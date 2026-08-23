@@ -89,7 +89,7 @@ See `xhisperrc.default` for all keys. Notable ones:
 | `recording-target` | Substring of a capture device name to prefer; empty = default. |
 | `ptt-key` | Push-to-talk key: `rightctrl` (default), `leftctrl`, `rightalt`, `leftalt`, `rightshift`, `leftshift`. |
 | `double-tap-ms` | Tap window for double-tap / continuous latch (default 500). |
-| `typing-mode` | `unicode` (SendInput) or `paste` (clipboard Ctrl+V). |
+| `typing-mode` | `paste` (clipboard Ctrl+V, default, reliable for any language) or `unicode` (per-character SendInput; for terminals that need it). |
 | `show-bar` | `1`/`0` for the floating bar. |
 
 ### API key failover

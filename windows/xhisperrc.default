@@ -31,10 +31,12 @@ ptt-key : rightctrl
 # Tap window (ms) for detecting a double-tap / latch.
 double-tap-ms : 500
 
-# Typing method: unicode (SendInput, recommended) | paste (clipboard Ctrl+V).
-typing-mode : unicode
+# Typing method: paste (clipboard Ctrl+V, recommended - reliable for any
+# language) | unicode (per-character SendInput; needed for terminals that don't
+# accept Ctrl+V, but can garble fast non-Latin text).
+typing-mode : paste
 
-# Delay in ms between injected characters (unicode mode). 0 = fastest.
+# Delay in ms between injected characters (unicode mode only). 0 = fastest.
 type-char-delay : 0
 
 # Extra delay in ms before typing the result (lets focus settle).

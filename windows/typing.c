@@ -46,10 +46,18 @@ static int paste_via_clipboard(const wchar_t *w)
     memcpy(dst, w, chars * sizeof(wchar_t));
     GlobalUnlock(hg);
 
-    if (!OpenClipboard(NULL)) { GlobalFree(hg); return 0; }
+    /* OpenClipboard can fail transiently if another app holds it; retry. */
+    int opened = 0;
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(NULL)) { opened = 1; break; }
+        Sleep(15);
+    }
+    if (!opened) { GlobalFree(hg); return 0; }
     EmptyClipboard();
     if (!SetClipboardData(CF_UNICODETEXT, hg)) { CloseClipboard(); GlobalFree(hg); return 0; }
     CloseClipboard(); /* clipboard owns hg now */
+
+    Sleep(30); /* let the clipboard settle before pasting */
 
     /* Ctrl down, V down, V up, Ctrl up */
     INPUT in[4];
