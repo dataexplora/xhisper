@@ -28,6 +28,7 @@
 #define WM_XH_RESULT    (WM_APP + 5)  /* lParam = heap UTF-8 transcription (owned) */
 
 #define XH_HOTKEY_TOGGLE 1
+#define XH_TIMER_PENDING_STOP 1   /* SetTimer id for the double-tap wait window */
 
 /* Tray menu command ids. */
 #define IDM_TOGGLE      2001
@@ -52,8 +53,8 @@ typedef struct {
     double  silence_threshold_db;   /* peak dBFS below which = silence */
     wchar_t recording_target[128];  /* capture device name substring; empty=default */
 
-    UINT    hotkey_mods;            /* MOD_ALT|MOD_CONTROL|... (no MOD_NOREPEAT here) */
-    UINT    hotkey_vk;              /* virtual-key code */
+    UINT    ptt_vk;                 /* dedicated PTT key virtual-key (e.g. VK_RCONTROL) */
+    int     double_tap_ms;          /* tap window for double-tap / continuous mode */
 
     int     typing_paste;           /* 0 = SendInput Unicode, 1 = clipboard Ctrl+V */
     int     type_char_delay_ms;     /* inter-character delay when typing */

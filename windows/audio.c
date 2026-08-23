@@ -74,7 +74,18 @@ static float frame_to_mono(const BYTE *p, WORD channels, WORD bits, int isFloat)
     return (float)(sum / (channels ? channels : 1));
 }
 
-/* Linear-resample the accumulated mono buffer to OUT_RATE int16. */
+static int16_t clamp_i16(double v)
+{
+    if (v > 1.0) v = 1.0;
+    if (v < -1.0) v = -1.0;
+    return (int16_t)(v * 32767.0);
+}
+
+/* Resample the accumulated mono buffer to OUT_RATE int16.
+ * Downsampling (the usual 48k/44.1k -> 16k case) uses window averaging, which
+ * acts as an anti-aliasing low-pass filter - naive point/linear decimation
+ * folds high frequencies back into the speech band and garbles recognition.
+ * Upsampling (rare) falls back to linear interpolation. */
 static void finalize_resample(void)
 {
     free(g_pcm); g_pcm = NULL; g_pcmCount = 0;
@@ -83,29 +94,41 @@ static void finalize_resample(void)
     if (g_inRate == OUT_RATE) {
         g_pcm = (int16_t *)malloc(g_monoCount * sizeof(int16_t));
         if (!g_pcm) return;
-        for (size_t i = 0; i < g_monoCount; i++) {
-            float v = g_mono[i];
-            if (v > 1) v = 1; if (v < -1) v = -1;
-            g_pcm[i] = (int16_t)(v * 32767.0f);
-        }
+        for (size_t i = 0; i < g_monoCount; i++) g_pcm[i] = clamp_i16(g_mono[i]);
         g_pcmCount = g_monoCount;
         return;
     }
 
-    double ratio = (double)OUT_RATE / (double)g_inRate;
-    size_t outN = (size_t)((double)g_monoCount * ratio) + 1;
+    double step = (double)g_inRate / (double)OUT_RATE; /* input samples per output sample */
+    size_t outN = (size_t)((double)g_monoCount / step) + 1;
     g_pcm = (int16_t *)malloc(outN * sizeof(int16_t));
     if (!g_pcm) return;
     size_t w = 0;
-    for (size_t i = 0; i < outN; i++) {
-        double srcPos = (double)i / ratio;
-        size_t i0 = (size_t)srcPos;
-        if (i0 >= g_monoCount) break;
-        size_t i1 = (i0 + 1 < g_monoCount) ? i0 + 1 : i0;
-        double frac = srcPos - (double)i0;
-        double v = g_mono[i0] * (1.0 - frac) + g_mono[i1] * frac;
-        if (v > 1) v = 1; if (v < -1) v = -1;
-        g_pcm[w++] = (int16_t)(v * 32767.0);
+
+    if (step > 1.0) {
+        /* Downsample: average each input window -> box low-pass + decimate. */
+        for (size_t i = 0; i < outN; i++) {
+            double startf = (double)i * step;
+            double endf = startf + step;
+            size_t s = (size_t)startf;
+            size_t e = (size_t)(endf + 0.5);
+            if (e <= s) e = s + 1;
+            if (s >= g_monoCount) break;
+            if (e > g_monoCount) e = g_monoCount;
+            double sum = 0.0;
+            for (size_t k = s; k < e; k++) sum += g_mono[k];
+            g_pcm[w++] = clamp_i16(sum / (double)(e - s));
+        }
+    } else {
+        /* Upsample: linear interpolation. */
+        for (size_t i = 0; i < outN; i++) {
+            double srcPos = (double)i * step;
+            size_t i0 = (size_t)srcPos;
+            if (i0 >= g_monoCount) break;
+            size_t i1 = (i0 + 1 < g_monoCount) ? i0 + 1 : i0;
+            double frac = srcPos - (double)i0;
+            g_pcm[w++] = clamp_i16(g_mono[i0] * (1.0 - frac) + g_mono[i1] * frac);
+        }
     }
     g_pcmCount = w;
 }

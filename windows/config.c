@@ -30,8 +30,14 @@ static const char *DEFAULT_XHISPERRC =
     "# Capture device name substring to prefer (empty = system default input).\r\n"
     "recording-target :\r\n"
     "\r\n"
-    "# Global toggle hotkey. Mods: ctrl alt shift win. Key: a-z 0-9 f1-f24 space etc.\r\n"
-    "hotkey : ctrl+alt+space\r\n"
+    "# Push-to-talk key (a single dedicated key, consumed while xhisper runs):\r\n"
+    "#   rightctrl | leftctrl | rightalt | leftalt | rightshift | leftshift\r\n"
+    "# Hold it to record (release = stop + transcribe). Quick-tap then tap again\r\n"
+    "# within double-tap-ms for continuous/latched mode (tap once more to stop).\r\n"
+    "ptt-key : rightctrl\r\n"
+    "\r\n"
+    "# Tap window (ms) for detecting a double-tap / latch.\r\n"
+    "double-tap-ms : 500\r\n"
     "\r\n"
     "# Typing method: unicode (SendInput, recommended) | paste (clipboard Ctrl+V).\r\n"
     "typing-mode : unicode\r\n"
@@ -64,8 +70,8 @@ void config_defaults(Config *cfg)
     cfg->transcribe_timeout = 120;
     cfg->silence_threshold_db = -50.0;
     cfg->recording_target[0] = 0;
-    cfg->hotkey_mods = MOD_CONTROL | MOD_ALT;
-    cfg->hotkey_vk = VK_SPACE;
+    cfg->ptt_vk = VK_RCONTROL;
+    cfg->double_tap_ms = 500;
     cfg->typing_paste = 0;
     cfg->type_char_delay_ms = 0;
     cfg->post_transcribe_delay_ms = 0;
@@ -120,49 +126,16 @@ static void trim(char *s)
     if (len >= 2 && s[0]=='"' && s[len-1]=='"') { memmove(s, s+1, len-2); s[len-2]=0; }
 }
 
-/* Map a key-name token to a virtual-key code. 0 = unknown. */
-static UINT keyname_to_vk(const char *k)
+/* Map a ptt-key name to its side-specific virtual-key code. 0 = unknown. */
+static UINT pttkey_to_vk(const char *k)
 {
-    if (strlen(k) == 1) {
-        char c = (char)toupper((unsigned char)k[0]);
-        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return (UINT)c;
-    }
-    if (_stricmp(k, "space") == 0)  return VK_SPACE;
-    if (_stricmp(k, "enter") == 0 || _stricmp(k, "return") == 0) return VK_RETURN;
-    if (_stricmp(k, "tab") == 0)    return VK_TAB;
-    if (_stricmp(k, "esc") == 0 || _stricmp(k, "escape") == 0) return VK_ESCAPE;
-    if (_stricmp(k, "insert") == 0 || _stricmp(k, "ins") == 0) return VK_INSERT;
-    if (_stricmp(k, "delete") == 0 || _stricmp(k, "del") == 0) return VK_DELETE;
-    if (_stricmp(k, "home") == 0)   return VK_HOME;
-    if (_stricmp(k, "end") == 0)    return VK_END;
-    if (_stricmp(k, "pageup") == 0) return VK_PRIOR;
-    if (_stricmp(k, "pagedown") == 0) return VK_NEXT;
-    if (_stricmp(k, "backtick") == 0 || _stricmp(k, "grave") == 0) return VK_OEM_3;
-    if (k[0]=='f' || k[0]=='F') {
-        int n = atoi(k + 1);
-        if (n >= 1 && n <= 24) return VK_F1 + (n - 1);
-    }
+    if (_stricmp(k,"rightctrl")==0 || _stricmp(k,"rctrl")==0)   return VK_RCONTROL;
+    if (_stricmp(k,"leftctrl")==0  || _stricmp(k,"lctrl")==0)   return VK_LCONTROL;
+    if (_stricmp(k,"rightalt")==0  || _stricmp(k,"ralt")==0)    return VK_RMENU;
+    if (_stricmp(k,"leftalt")==0   || _stricmp(k,"lalt")==0)    return VK_LMENU;
+    if (_stricmp(k,"rightshift")==0|| _stricmp(k,"rshift")==0)  return VK_RSHIFT;
+    if (_stricmp(k,"leftshift")==0 || _stricmp(k,"lshift")==0)  return VK_LSHIFT;
     return 0;
-}
-
-static void parse_hotkey(const char *spec, Config *cfg)
-{
-    char buf[128];
-    strncpy_s(buf, sizeof(buf), spec, _TRUNCATE);
-    UINT mods = 0, vk = 0;
-    char *ctx = NULL;
-    for (char *tok = strtok_s(buf, "+", &ctx); tok; tok = strtok_s(NULL, "+", &ctx)) {
-        char t[64];
-        strncpy_s(t, sizeof(t), tok, _TRUNCATE);
-        trim(t);
-        if (!t[0]) continue;
-        if (_stricmp(t,"ctrl")==0 || _stricmp(t,"control")==0) mods |= MOD_CONTROL;
-        else if (_stricmp(t,"alt")==0) mods |= MOD_ALT;
-        else if (_stricmp(t,"shift")==0) mods |= MOD_SHIFT;
-        else if (_stricmp(t,"win")==0 || _stricmp(t,"super")==0 || _stricmp(t,"meta")==0) mods |= MOD_WIN;
-        else { UINT k = keyname_to_vk(t); if (k) vk = k; }
-    }
-    if (vk) { cfg->hotkey_mods = mods; cfg->hotkey_vk = vk; }
 }
 
 static void apply_kv(Config *cfg, const char *key, const char *val)
@@ -176,7 +149,8 @@ static void apply_kv(Config *cfg, const char *key, const char *val)
     else if (_stricmp(key,"silence-threshold")==0) cfg->silence_threshold_db = atof(val);
     else if (_stricmp(key,"recording-target")==0) {
         wchar_t *w = utf8_to_wide(val); if (w){ wcsncpy_s(cfg->recording_target,128,w,_TRUNCATE); free(w);} }
-    else if (_stricmp(key,"hotkey")==0) parse_hotkey(val, cfg);
+    else if (_stricmp(key,"ptt-key")==0) { UINT v = pttkey_to_vk(val); if (v) cfg->ptt_vk = v; }
+    else if (_stricmp(key,"double-tap-ms")==0) { int v = atoi(val); if (v > 0) cfg->double_tap_ms = v; }
     else if (_stricmp(key,"typing-mode")==0) cfg->typing_paste = (_stricmp(val,"paste")==0) ? 1 : 0;
     else if (_stricmp(key,"type-char-delay")==0) cfg->type_char_delay_ms = atoi(val);
     else if (_stricmp(key,"post-transcribe-delay")==0) cfg->post_transcribe_delay_ms = atoi(val);
@@ -271,8 +245,8 @@ void config_load(void)
     }
 
     g_app.cfg = c;
-    xh_log("config loaded: backend=%ls hotkey_mods=%u vk=%u chunk=%d bar=%d key=%s key2=%s",
-           c.backend, c.hotkey_mods, c.hotkey_vk, c.chunk_threshold, c.show_bar,
+    xh_log("config loaded: backend=%ls ptt_vk=0x%02X double_tap=%dms chunk=%d bar=%d key=%s key2=%s",
+           c.backend, c.ptt_vk, c.double_tap_ms, c.chunk_threshold, c.show_bar,
            c.elevenlabs_key[0] ? "set" : "MISSING",
            c.elevenlabs_key2[0] ? "set" : "none");
 }

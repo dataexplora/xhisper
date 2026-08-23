@@ -62,11 +62,29 @@ static int paste_via_clipboard(const wchar_t *w)
     return 1;
 }
 
+/* Force-release any modifier keys so injected text isn't turned into chords
+ * (e.g. if the user is still holding a modifier when typing begins). */
+static void release_modifiers(void)
+{
+    WORD keys[] = { VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
+                    VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN };
+    INPUT in[8];
+    memset(in, 0, sizeof(in));
+    for (int i = 0; i < 8; i++) {
+        in[i].type = INPUT_KEYBOARD;
+        in[i].ki.wVk = keys[i];
+        in[i].ki.dwFlags = KEYEVENTF_KEYUP;
+    }
+    SendInput(8, in, sizeof(INPUT));
+}
+
 void typing_type_utf8(const char *utf8)
 {
     if (!utf8 || !utf8[0]) return;
     wchar_t *w = utf8_to_wide(utf8);
     if (!w) return;
+
+    release_modifiers();
 
     if (g_app.cfg.typing_paste) {
         if (!paste_via_clipboard(w))

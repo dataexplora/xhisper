@@ -22,8 +22,14 @@ silence-threshold : -50
 # Capture device name substring to prefer (empty = system default input).
 recording-target :
 
-# Global toggle hotkey. Mods: ctrl alt shift win. Key: a-z 0-9 f1-f24 space etc.
-hotkey : ctrl+alt+space
+# Push-to-talk key (a single dedicated key, consumed while xhisper runs):
+#   rightctrl | leftctrl | rightalt | leftalt | rightshift | leftshift
+# Hold it to record (release = stop + transcribe). Quick-tap then tap again
+# within double-tap-ms for continuous/latched mode (tap once more to stop).
+ptt-key : rightctrl
+
+# Tap window (ms) for detecting a double-tap / latch.
+double-tap-ms : 500
 
 # Typing method: unicode (SendInput, recommended) | paste (clipboard Ctrl+V).
 typing-mode : unicode

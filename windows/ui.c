@@ -211,28 +211,124 @@ void app_set_state(int st)
     if (g_app.hwndMain) PostMessageW(g_app.hwndMain, WM_XH_STATE, (WPARAM)st, 0);
 }
 
+static void ptt_start_recording(void)
+{
+    if ((int)InterlockedCompareExchange(&g_app.state, 0, 0) != ST_IDLE) return;
+    app_set_state(ST_RECORDING);
+    if (!audio_start()) app_set_state(ST_IDLE);
+}
+
+static void ptt_stop_transcribe(void)
+{
+    if ((int)InterlockedCompareExchange(&g_app.state, 0, 0) == ST_RECORDING)
+        audio_stop(); /* worker finalizes -> transcribing -> idle */
+}
+
+/* ---------- push-to-talk / double-tap / continuous state machine ----------
+ * Mirrors xhisper_rightctrl_daemon.sh:
+ *   hold  -> record while held; release = stop + transcribe (push-to-talk)
+ *   quick tap -> record, then wait double_tap_ms for a second tap
+ *   double tap -> continuous (latched) mode; tap again to stop
+ * All PTT state is touched only on the main thread (LL hook + WM_TIMER). */
+static HHOOK g_kbHook = NULL;
+static int   g_pttDown = 0;        /* physical key currently down (dedupe repeats) */
+static int   g_continuous = 0;     /* latched recording */
+static int   g_pendingStop = 0;    /* double-tap wait timer active */
+static int   g_blockUntilRelease = 0;
+static DWORD g_pressStartMs = 0;
+
+static void ptt_on_down(void)
+{
+    int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
+    if (st == ST_TRANSCRIBING) { g_blockUntilRelease = 1; return; }
+    if (g_blockUntilRelease) return;
+
+    g_pressStartMs = GetTickCount();
+
+    if (st == ST_RECORDING && g_continuous) {
+        /* tap while latched -> stop */
+        g_continuous = 0;
+        ptt_stop_transcribe();
+        g_blockUntilRelease = 1;
+        xh_log("ptt: tap in continuous -> stop");
+        return;
+    }
+    if (st == ST_RECORDING && g_pendingStop) {
+        /* second tap inside the window -> continuous mode */
+        KillTimer(g_app.hwndMain, XH_TIMER_PENDING_STOP);
+        g_pendingStop = 0;
+        g_continuous = 1;
+        xh_log("ptt: double-tap -> continuous mode");
+        return;
+    }
+    if (st == ST_IDLE) {
+        ptt_start_recording();
+    }
+}
+
+static void ptt_on_up(void)
+{
+    if (g_blockUntilRelease) { g_blockUntilRelease = 0; return; }
+    if (g_continuous) return; /* latched: ignore release */
+
+    if ((int)InterlockedCompareExchange(&g_app.state, 0, 0) == ST_RECORDING) {
+        DWORD held = GetTickCount() - g_pressStartMs;
+        if ((int)held > g_app.cfg.double_tap_ms) {
+            xh_log("ptt: held %lums -> stop", held);
+            ptt_stop_transcribe();
+        } else {
+            g_pendingStop = 1;
+            SetTimer(g_app.hwndMain, XH_TIMER_PENDING_STOP, (UINT)g_app.cfg.double_tap_ms, NULL);
+        }
+    }
+}
+
+/* Called from WM_TIMER when the double-tap window elapsed with no second tap. */
+void ptt_pending_stop_fire(void)
+{
+    KillTimer(g_app.hwndMain, XH_TIMER_PENDING_STOP);
+    g_pendingStop = 0;
+    if ((int)InterlockedCompareExchange(&g_app.state, 0, 0) == ST_RECORDING && !g_continuous)
+        ptt_stop_transcribe();
+}
+
+static LRESULT CALLBACK ll_kb_proc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION) {
+        KBDLLHOOKSTRUCT *k = (KBDLLHOOKSTRUCT *)lParam;
+        if (k->vkCode == g_app.cfg.ptt_vk) {
+            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
+                if (!g_pttDown) { g_pttDown = 1; ptt_on_down(); }
+            } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
+                g_pttDown = 0; ptt_on_up();
+            }
+            return 1; /* consume the PTT key so apps never see it (no Ctrl chords) */
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
+/* Tray double-click / CLI --toggle: simple latching start/stop. */
 void app_toggle(void)
 {
     int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
     if (st == ST_IDLE) {
-        app_set_state(ST_RECORDING);
-        if (!audio_start()) { app_set_state(ST_IDLE); }
+        ptt_start_recording();
     } else if (st == ST_RECORDING) {
-        audio_stop(); /* worker finalizes -> transcribing -> idle */
+        g_continuous = 0; g_pendingStop = 0;
+        ptt_stop_transcribe();
     }
-    /* transcribing: ignore toggle */
 }
 
 void ui_apply_hotkey(void)
 {
-    UnregisterHotKey(g_app.hwndMain, XH_HOTKEY_TOGGLE);
-    UINT mods = g_app.cfg.hotkey_mods | MOD_NOREPEAT;
-    if (!RegisterHotKey(g_app.hwndMain, XH_HOTKEY_TOGGLE, mods, g_app.cfg.hotkey_vk)) {
-        xh_log("hotkey: RegisterHotKey failed (mods=%u vk=%u err=%lu) - is it taken?",
-               g_app.cfg.hotkey_mods, g_app.cfg.hotkey_vk, GetLastError());
-    } else {
-        xh_log("hotkey: registered mods=%u vk=%u", g_app.cfg.hotkey_mods, g_app.cfg.hotkey_vk);
+    if (!g_kbHook) {
+        g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kb_proc, g_app.hInst, 0);
+        if (!g_kbHook) xh_log("ptt: SetWindowsHookEx failed err=%lu", GetLastError());
+        else xh_log("ptt: keyboard hook installed (ptt_vk=0x%02X)", g_app.cfg.ptt_vk);
     }
+    /* ptt_vk / double_tap_ms are read live in the hook, so config changes apply
+     * immediately without reinstalling the hook. */
 }
 
 /* ---------- main window proc ---------- */
@@ -246,8 +342,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 app_toggle();
             return 0;
 
-        case WM_HOTKEY:
-            if (wp == XH_HOTKEY_TOGGLE) app_toggle();
+        case WM_TIMER:
+            if (wp == XH_TIMER_PENDING_STOP) ptt_pending_stop_fire();
             return 0;
 
         case WM_XH_STATE:
@@ -358,7 +454,7 @@ int ui_init(HINSTANCE hInst)
 
 void ui_shutdown(void)
 {
-    UnregisterHotKey(g_app.hwndMain, XH_HOTKEY_TOGGLE);
+    if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = NULL; }
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     if (g_iconIdle) DestroyIcon(g_iconIdle);
     if (g_iconRec)  DestroyIcon(g_iconRec);

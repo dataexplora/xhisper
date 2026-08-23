@@ -7,7 +7,9 @@ at the cursor in whatever app has focus.
 A single resident `xhisper.exe` (~200 KB, no runtime dependencies, MSVC `/MT`
 static build) provides:
 
-- **Global hotkey** toggle (default **Ctrl+Alt+Space**), configurable.
+- **Push-to-talk key** (default **Right Ctrl**): hold to record, release to
+  stop+transcribe; quick-tap then tap again for continuous/latched mode. The key
+  is captured globally (a low-level keyboard hook) so it never leaks to apps.
 - **Tray icon** whose color reflects state (idle / recording / transcribing) with a
   right-click menu.
 - **Always-on-top floating bar** docked bottom-center of the primary monitor,
@@ -50,10 +52,19 @@ This produces `xhisper.exe` in place. (The script auto-locates `vcvars64.bat`.)
 
 ## Usage
 
-- Press **Ctrl+Alt+Space** to start recording; press again to stop → it transcribes
-  and types the text at your cursor.
+The **Right Ctrl** key drives dictation (same behavior as the Linux/macOS
+right-ctrl daemon):
+
+- **Hold** Right Ctrl and speak; **release** to stop and type the text at your
+  cursor (push-to-talk).
+- **Quick-tap** to start; it records and auto-stops shortly after (the double-tap
+  window). Tap again within `double-tap-ms` to enter **continuous/latched mode**
+  (keeps recording hands-free) — **tap once more to stop**.
 - Or double-click the tray icon, or bind an external key / macro to
-  `xhisper.exe --toggle`.
+  `xhisper.exe --toggle` (simple start/stop).
+
+Change the key with `ptt-key` (`rightctrl`, `leftctrl`, `rightalt`, …) and the
+tap window with `double-tap-ms`.
 - Tray menu: toggle dictation, floating bar, autostart, firewall, reload config,
   open config folder, quit.
 
@@ -76,7 +87,8 @@ See `xhisperrc.default` for all keys. Notable ones:
 | `elevenlabs-chunk-threshold` | Seconds; recordings longer than this are chunked in parallel (0 = off). |
 | `silence-threshold` | Peak dBFS below which a take is treated as silence. |
 | `recording-target` | Substring of a capture device name to prefer; empty = default. |
-| `hotkey` | e.g. `ctrl+alt+space`, `win+shift+d`, `f9`. |
+| `ptt-key` | Push-to-talk key: `rightctrl` (default), `leftctrl`, `rightalt`, `leftalt`, `rightshift`, `leftshift`. |
+| `double-tap-ms` | Tap window for double-tap / continuous latch (default 500). |
 | `typing-mode` | `unicode` (SendInput) or `paste` (clipboard Ctrl+V). |
 | `show-bar` | `1`/`0` for the floating bar. |
 
