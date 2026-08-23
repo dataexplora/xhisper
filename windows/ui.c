@@ -10,9 +10,12 @@
 #include <stdio.h>
 #include <math.h>
 
-/* WhisperFlow-style minimal pill (bottom center). */
+/* WhisperFlow-style pill (bottom center). Tiny & faint when idle, grows when
+ * recording / transcribing. Bottom edge stays anchored; it expands upward. */
 #define BAR_W 260
 #define BAR_H 44
+#define BAR_W_IDLE 90
+#define BAR_H_IDLE 6
 
 static NOTIFYICONDATAW g_nid;
 static HICON g_iconIdle = NULL, g_iconRec = NULL, g_iconBusy = NULL;
@@ -87,6 +90,12 @@ static HICON icon_for_state(int st)
 }
 
 /* ---------- WhisperFlow-style floating bar (bottom center) ---------- */
+static int bar_active(void)
+{
+    int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
+    return st == ST_RECORDING || st == ST_TRANSCRIBING || g_barEmpty;
+}
+
 static void bar_position(void)
 {
     if (!g_app.hwndBar) return;
@@ -96,12 +105,18 @@ static void bar_position(void)
         wa.right = GetSystemMetrics(SM_CXSCREEN);
         wa.bottom = GetSystemMetrics(SM_CYSCREEN);
     }
-    int x = (wa.left + wa.right) / 2 - BAR_W / 2;
-    int y = wa.bottom - BAR_H - 24;
-    SetWindowPos(g_app.hwndBar, HWND_TOPMOST, x, y, BAR_W, BAR_H,
+    int active = bar_active();
+    int W = active ? BAR_W : BAR_W_IDLE;
+    int H = active ? BAR_H : BAR_H_IDLE;
+    int x = (wa.left + wa.right) / 2 - W / 2;
+    int y = wa.bottom - 12 - H;   /* bottom-anchored: grows upward */
+    SetWindowPos(g_app.hwndBar, HWND_TOPMOST, x, y, W, H,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    HRGN rgn = CreateRoundRectRgn(0, 0, BAR_W + 1, BAR_H + 1, BAR_H, BAR_H);
+    HRGN rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, H, H);
     SetWindowRgn(g_app.hwndBar, rgn, TRUE);
+    /* barely visible when idle, solid when active */
+    SetLayeredWindowAttributes(g_app.hwndBar, 0, active ? 240 : 90, LWA_ALPHA);
+    InvalidateRect(g_app.hwndBar, NULL, FALSE);
 }
 
 static void fill_round(HDC dc, RECT *r, int rad, COLORREF c)
@@ -188,17 +203,8 @@ static void bar_paint(HWND hwnd)
             FillRect(mem, &dr, db);
         }
         DeleteObject(db);
-    } else {
-        /* idle: minimal dim baseline dots */
-        HBRUSH db = CreateSolidBrush(RGB(70, 70, 78));
-        for (int i = 0; i < 3; i++) {
-            int cx = w / 2 - 14 + i * 14;
-            Ellipse(mem, cx - 2, mid - 2, cx + 2, mid + 2);
-            RECT dr = { cx - 2, mid - 2, cx + 2, mid + 2 };
-            FillRect(mem, &dr, db);
-        }
-        DeleteObject(db);
     }
+    /* idle: nothing but the faint thin pill (drawn by the background fill). */
 
     BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
@@ -450,7 +456,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (wp == XH_TIMER_EMPTY) {
                 KillTimer(hwnd, XH_TIMER_EMPTY);
                 g_barEmpty = 0;
-                if (g_app.hwndBar) InvalidateRect(g_app.hwndBar, NULL, FALSE);
+                if (g_app.cfg.show_bar) bar_position(); /* shrink back to idle */
             } else if (wp == XH_TIMER_ANIM) {
                 int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
                 if (st == ST_RECORDING)
@@ -475,15 +481,13 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 KillTimer(hwnd, XH_TIMER_ANIM);
             }
             tray_update();
-            if (g_app.cfg.show_bar && g_app.hwndBar)
-                InvalidateRect(g_app.hwndBar, NULL, FALSE);
+            if (g_app.cfg.show_bar) bar_position(); /* resize idle<->active */
             return 0;
         }
 
         case WM_XH_EMPTY:
             g_barEmpty = 1;
-            if (g_app.cfg.show_bar && g_app.hwndBar)
-                InvalidateRect(g_app.hwndBar, NULL, FALSE);
+            if (g_app.cfg.show_bar) bar_position(); /* grow to show the flash */
             SetTimer(hwnd, XH_TIMER_EMPTY, 1500, NULL);
             return 0;
 
