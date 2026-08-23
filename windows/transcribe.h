@@ -9,6 +9,13 @@
  * state; leaves final IDLE transition to the caller. */
 void transcribe_and_type(void);
 
+/* Re-transcribe the last recording (from disk) and paste it. */
+void transcribe_retry_last(void);
+
+/* Last transcription text (UTF-8, caller frees) / last recording size in KB. */
+char *transcribe_read_last_text(void);
+int   transcribe_last_wav_kb(void);
+
 /* Load the persisted active-key index (el_active) at startup. */
 void keystate_load(void);
 

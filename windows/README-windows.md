@@ -12,8 +12,11 @@ static build) provides:
   is captured globally (a low-level keyboard hook) so it never leaks to apps.
 - **Tray icon** whose color reflects state (idle / recording / transcribing) with a
   right-click menu.
-- **Always-on-top floating bar** docked bottom-center of the primary monitor,
-  showing state + a live mic level meter. Click-through, never steals focus.
+- **WhisperFlow-style floating pill** (bottom-center, matching the macOS app):
+  minimal when idle, a live **waveform** + **stop button** while recording, and a
+  **spinner** while transcribing. Always-on-top, never steals focus. Recovery
+  actions (**Retry last recording / Copy last transcription / Open last audio**)
+  live in the tray menu.
 - **WASAPI** microphone capture → 16 kHz mono, sent to **ElevenLabs Scribe** over
   WinHTTP. Long recordings are split into parallel chunk requests.
 - **SendInput Unicode** typing (no clipboard needed; all languages), with an

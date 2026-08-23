@@ -26,6 +26,7 @@
 #define WM_XH_CONFIG    (WM_APP + 3)  /* config/env file changed on disk */
 #define WM_XH_LEVEL     (WM_APP + 4)  /* wParam = peak level 0..100 */
 #define WM_XH_RESULT    (WM_APP + 5)  /* lParam = heap UTF-8 transcription (owned) */
+#define WM_XH_EMPTY     (WM_APP + 6)  /* transcription produced no speech; flash "no speech" */
 
 #define XH_HOTKEY_TOGGLE 1
 #define XH_TIMER_PENDING_STOP 1   /* SetTimer id for the double-tap wait window */
@@ -38,6 +39,17 @@
 #define IDM_FIREWALL    2005
 #define IDM_SHOWBAR     2006
 #define IDM_QUIT        2007
+#define IDM_RETRY       2008   /* retry last recording */
+#define IDM_COPYLAST    2009   /* copy last transcription */
+#define IDM_OPENAUDIO   2010   /* open last recording */
+
+/* floating-bar child button control ids */
+#define IDC_BAR_RETRY   3001
+#define IDC_BAR_COPY    3002
+#define IDC_BAR_OPEN    3003
+
+#define XH_TIMER_EMPTY  2      /* SetTimer id for clearing the "no speech" flash */
+#define XH_TIMER_ANIM   3      /* drives waveform / spinner animation on the bar */
 
 typedef enum {
     ST_IDLE = 0,

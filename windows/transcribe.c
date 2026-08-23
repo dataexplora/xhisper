@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 #define BOUNDARY "----xhisperFormBoundary8f2ac1"
 
@@ -372,49 +373,156 @@ static char *transcribe_dispatch(const int16_t *pcm, size_t count, int rate)
     return text2;
 }
 
+static double pcm_peak_dbfs(const int16_t *pcm, size_t count)
+{
+    int mx = 0;
+    for (size_t i = 0; i < count; i++) {
+        int a = pcm[i] < 0 ? -pcm[i] : pcm[i];
+        if (a > mx) mx = a;
+    }
+    if (mx <= 0) return -120.0;
+    double db = 20.0 * log10((double)mx / 32768.0);
+    return db > 0 ? 0 : db;
+}
+
+static int have_key(void)
+{
+    if (_wcsicmp(g_app.cfg.backend, L"groq") == 0) return g_app.cfg.groq_key[0] != 0;
+    return g_app.cfg.elevenlabs_key[0] != 0 || g_app.cfg.elevenlabs_key2[0] != 0;
+}
+
+/* Core: transcribe the given PCM and paste it. applySilence gates on silence
+ * (live path); retry passes 0 so an explicit retry always runs. */
+static void process_pcm_and_type(const int16_t *pcm, size_t count, int rate, int applySilence)
+{
+    if (!pcm || count == 0) { xh_log("transcribe: empty recording"); ui_signal_empty(); return; }
+    if (!have_key()) { xh_log("transcribe: no API key configured"); return; }
+
+    double dbfs = pcm_peak_dbfs(pcm, count);
+    if (applySilence && dbfs < g_app.cfg.silence_threshold_db) {
+        xh_log("transcribe: silence (%.1f dBFS < %.1f), skipping", dbfs, g_app.cfg.silence_threshold_db);
+        ui_signal_empty();
+        return;
+    }
+
+    app_set_state(ST_TRANSCRIBING);
+    xh_log("transcribe: %.1f s of audio (%.1f dBFS)", (double)count / (double)rate, dbfs);
+
+    char *text = transcribe_dispatch(pcm, count, rate);
+    char *s = text;
+    if (s) {
+        while (*s==' '||*s=='\t'||*s=='\n'||*s=='\r') s++;
+        size_t l = strlen(s);
+        while (l && (s[l-1]==' '||s[l-1]=='\t'||s[l-1]=='\n'||s[l-1]=='\r')) s[--l]=0;
+    }
+    if (!s || !s[0]) { free(text); xh_log("transcribe: no text"); ui_signal_empty(); return; }
+
+    save_last(s);
+    if (g_app.cfg.post_transcribe_delay_ms > 0) Sleep(g_app.cfg.post_transcribe_delay_ms);
+    typing_type_utf8(s);
+    xh_log("transcribe: typed %zu bytes", strlen(s));
+    free(text);
+}
+
+/* Persist the finalized recording so "Retry last recording" can re-run it. */
+static void save_last_wav(const int16_t *pcm, size_t count, int rate)
+{
+    size_t len = 0;
+    BYTE *w = build_wav(pcm, count, rate, &len);
+    if (!w) return;
+    HANDLE h = CreateFileW(g_app.wavPath, GENERIC_WRITE, 0, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0; WriteFile(h, w, (DWORD)len, &wrote, NULL); CloseHandle(h);
+    }
+    free(w);
+}
+
+/* Load our own 16-bit mono WAV back into PCM. */
+static int load_last_wav(int16_t **outPcm, size_t *outCount, int *outRate)
+{
+    *outPcm = NULL; *outCount = 0; *outRate = 16000;
+    HANDLE h = CreateFileW(g_app.wavPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(h, NULL);
+    if (sz == INVALID_FILE_SIZE || sz < 44) { CloseHandle(h); return 0; }
+    BYTE *buf = (BYTE *)malloc(sz);
+    if (!buf) { CloseHandle(h); return 0; }
+    DWORD got = 0, off = 0;
+    while (off < sz && ReadFile(h, buf + off, sz - off, &got, NULL) && got) off += got;
+    CloseHandle(h);
+    if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) { free(buf); return 0; }
+    uint32_t rate = 0, dataSz = 0;
+    memcpy(&rate, buf + 24, 4);
+    memcpy(&dataSz, buf + 40, 4);
+    if ((size_t)44 + dataSz > sz) dataSz = sz - 44;
+    size_t cnt = dataSz / sizeof(int16_t);
+    int16_t *pcm = (int16_t *)malloc(cnt * sizeof(int16_t));
+    if (!pcm) { free(buf); return 0; }
+    memcpy(pcm, buf + 44, cnt * sizeof(int16_t));
+    free(buf);
+    *outPcm = pcm; *outCount = cnt; *outRate = rate ? (int)rate : 16000;
+    return 1;
+}
+
 void transcribe_and_type(void)
 {
     const int16_t *pcm = audio_pcm();
     size_t count = audio_pcm_count();
     int rate = audio_rate();
+    if (pcm && count) save_last_wav(pcm, count, rate);
+    process_pcm_and_type(pcm, count, rate, 1);
+}
 
-    if (!pcm || count == 0) { xh_log("transcribe: empty recording"); return; }
+static DWORD WINAPI retry_worker(LPVOID param)
+{
+    (void)param;
+    int16_t *pcm = NULL; size_t count = 0; int rate = 16000;
+    if (load_last_wav(&pcm, &count, &rate))
+        process_pcm_and_type(pcm, count, rate, 0); /* explicit retry: no silence gate */
+    else
+        xh_log("retry: no last recording");
+    free(pcm);
+    app_set_state(ST_IDLE);
+    return 0;
+}
 
-    double dbfs = audio_peak_dbfs();
-    if (dbfs < g_app.cfg.silence_threshold_db) {
-        xh_log("transcribe: silence (%.1f dBFS < %.1f), skipping", dbfs, g_app.cfg.silence_threshold_db);
+void transcribe_retry_last(void)
+{
+    if ((int)InterlockedCompareExchange(&g_app.state, 0, 0) != ST_IDLE) {
+        xh_log("retry: busy, ignored");
         return;
     }
+    HANDLE t = CreateThread(NULL, 0, retry_worker, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+}
 
-    if ((g_app.cfg.backend[0]==0 || _wcsicmp(g_app.cfg.backend,L"elevenlabs")==0)
-        && !g_app.cfg.elevenlabs_key[0] && !g_app.cfg.elevenlabs_key2[0]) {
-        xh_log("transcribe: no ElevenLabs API key configured");
-        return;
-    }
-    if (_wcsicmp(g_app.cfg.backend, L"groq") == 0 && !g_app.cfg.groq_key[0]) {
-        xh_log("transcribe: GROQ_API_KEY missing");
-        return;
-    }
+/* Last transcription text (UTF-8). Caller frees. NULL if none. */
+char *transcribe_read_last_text(void)
+{
+    HANDLE h = CreateFileW(g_app.lastTextFile, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(h, NULL);
+    if (sz == INVALID_FILE_SIZE || sz == 0) { CloseHandle(h); return NULL; }
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf) { CloseHandle(h); return NULL; }
+    DWORD got = 0, off = 0;
+    while (off < sz && ReadFile(h, buf + off, sz - off, &got, NULL) && got) off += got;
+    buf[off] = 0;
+    CloseHandle(h);
+    return buf;
+}
 
-    app_set_state(ST_TRANSCRIBING);
-
-    double secs = (double)count / (double)rate;
-    xh_log("transcribe: %.1f s of audio (%.1f dBFS)", secs, dbfs);
-
-    char *text = transcribe_dispatch(pcm, count, rate);
-    if (!text || !text[0]) { free(text); xh_log("transcribe: no text"); return; }
-
-    /* trim leading/trailing whitespace */
-    char *s = text;
-    while (*s==' '||*s=='\t'||*s=='\n'||*s=='\r') s++;
-    size_t l = strlen(s);
-    while (l && (s[l-1]==' '||s[l-1]=='\t'||s[l-1]=='\n'||s[l-1]=='\r')) s[--l]=0;
-
-    if (l) {
-        save_last(s);
-        if (g_app.cfg.post_transcribe_delay_ms > 0) Sleep(g_app.cfg.post_transcribe_delay_ms);
-        typing_type_utf8(s);
-        xh_log("transcribe: typed %zu bytes", l);
-    }
-    free(text);
+/* Size of the last recording in KB, or -1 if none. */
+int transcribe_last_wav_kb(void)
+{
+    HANDLE h = CreateFileW(g_app.wavPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD sz = GetFileSize(h, NULL);
+    CloseHandle(h);
+    if (sz == INVALID_FILE_SIZE) return -1;
+    return (int)(sz / 1024);
 }

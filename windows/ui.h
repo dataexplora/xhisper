@@ -18,4 +18,7 @@ void ui_apply_hotkey(void);
 /* Show/hide + reposition the floating bar per config. */
 void ui_apply_bar(void);
 
+/* Flash the "no speech" state on the bar (safe from worker threads). */
+void ui_signal_empty(void);
+
 #endif

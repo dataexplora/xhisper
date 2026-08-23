@@ -2,16 +2,34 @@
 #include "audio.h"
 #include "config.h"
 #include "system.h"
+#include "transcribe.h"
 #include <shellapi.h>
+#include <windowsx.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <math.h>
 
-#define BAR_W 240
-#define BAR_H 40
+/* WhisperFlow-style minimal pill (bottom center). */
+#define BAR_W 260
+#define BAR_H 44
 
 static NOTIFYICONDATAW g_nid;
 static HICON g_iconIdle = NULL, g_iconRec = NULL, g_iconBusy = NULL;
-static HFONT g_font = NULL;
+static int   g_barEmpty = 0;      /* transient "no speech" flash */
+
+/* WhisperFlow-style bar state: rolling waveform + spinner phase. */
+#define WAVE_N 40
+static int  g_wave[WAVE_N];
+static int  g_animPhase = 0;
+static RECT g_stopRect = {0,0,0,0};   /* clickable stop button (recording) */
+
+static void wave_clear(void) { for (int i = 0; i < WAVE_N; i++) g_wave[i] = 0; }
+static void wave_push(int lvl)
+{
+    memmove(g_wave, g_wave + 1, (WAVE_N - 1) * sizeof(int));
+    g_wave[WAVE_N - 1] = lvl < 0 ? 0 : (lvl > 100 ? 100 : lvl);
+}
 
 /* ---------- dynamically drawn status icons (colored dot) ---------- */
 static HICON make_dot_icon(COLORREF color)
@@ -68,7 +86,7 @@ static HICON icon_for_state(int st)
     }
 }
 
-/* ---------- floating bar ---------- */
+/* ---------- WhisperFlow-style floating bar (bottom center) ---------- */
 static void bar_position(void)
 {
     if (!g_app.hwndBar) return;
@@ -79,11 +97,22 @@ static void bar_position(void)
         wa.bottom = GetSystemMetrics(SM_CYSCREEN);
     }
     int x = (wa.left + wa.right) / 2 - BAR_W / 2;
-    int y = wa.bottom - BAR_H - 12;
+    int y = wa.bottom - BAR_H - 24;
     SetWindowPos(g_app.hwndBar, HWND_TOPMOST, x, y, BAR_W, BAR_H,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    HRGN rgn = CreateRoundRectRgn(0, 0, BAR_W + 1, BAR_H + 1, 18, 18);
+    HRGN rgn = CreateRoundRectRgn(0, 0, BAR_W + 1, BAR_H + 1, BAR_H, BAR_H);
     SetWindowRgn(g_app.hwndBar, rgn, TRUE);
+}
+
+static void fill_round(HDC dc, RECT *r, int rad, COLORREF c)
+{
+    HBRUSH b = CreateSolidBrush(c);
+    HPEN p = CreatePen(PS_SOLID, 1, c);
+    HBRUSH ob = (HBRUSH)SelectObject(dc, b);
+    HPEN op = (HPEN)SelectObject(dc, p);
+    RoundRect(dc, r->left, r->top, r->right, r->bottom, rad, rad);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(b); DeleteObject(p);
 }
 
 static void bar_paint(HWND hwnd)
@@ -91,56 +120,85 @@ static void bar_paint(HWND hwnd)
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(hwnd, &ps);
     RECT rc; GetClientRect(hwnd, &rc);
-    int w = rc.right, h = rc.bottom;
+    int w = rc.right, h = rc.bottom, mid = h / 2;
 
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
     HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
 
-    HBRUSH bg = CreateSolidBrush(RGB(28, 28, 32));
+    /* pill background */
+    HBRUSH bg = CreateSolidBrush(RGB(20, 20, 24));
     FillRect(mem, &rc, bg);
     DeleteObject(bg);
 
     int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
-    COLORREF dotc = RGB(120,120,128);
-    const wchar_t *label = L"xhisper  \x2022  idle";
-    if (st == ST_RECORDING)    { dotc = RGB(235,70,70);  label = L"recording\x2026"; }
-    else if (st == ST_TRANSCRIBING) { dotc = RGB(240,185,60); label = L"transcribing\x2026"; }
+    SetRectEmpty(&g_stopRect);
 
-    /* status dot */
-    int cy = h / 2;
-    HBRUSH db = CreateSolidBrush(dotc);
-    HPEN dp = CreatePen(PS_SOLID, 1, dotc);
-    HBRUSH ob = (HBRUSH)SelectObject(mem, db);
-    HPEN op = (HPEN)SelectObject(mem, dp);
-    Ellipse(mem, 14, cy - 6, 26, cy + 6);
-    SelectObject(mem, ob); SelectObject(mem, op);
-    DeleteObject(db); DeleteObject(dp);
-
-    /* label */
-    SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, RGB(232,232,236));
-    HFONT of = (HFONT)SelectObject(mem, g_font);
-    RECT tr = { 36, 0, w - 12, h };
-    DrawTextW(mem, label, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
-
-    /* level meter while recording */
     if (st == ST_RECORDING) {
-        int lvl = (int)InterlockedCompareExchange(&g_app.level, 0, 0);
-        int mx = 132, my = cy - 5, mw = w - mx - 16, mh = 10;
-        HBRUSH track = CreateSolidBrush(RGB(50,50,56));
-        RECT trk = { mx, my, mx + mw, my + mh };
-        FillRect(mem, &trk, track);
-        DeleteObject(track);
-        int fw = (mw * lvl) / 100;
-        if (fw > 0) {
-            HBRUSH fill = CreateSolidBrush(RGB(90,200,120));
-            RECT fr = { mx, my, mx + fw, my + mh };
-            FillRect(mem, &fr, fill);
-            DeleteObject(fill);
+        /* red REC dot (pulsing) at left */
+        int pulse = 180 + (int)(60 * ((g_animPhase % 20) < 10 ? 1 : 0));
+        HBRUSH rb = CreateSolidBrush(RGB(pulse > 255 ? 255 : pulse, 60, 60));
+        HBRUSH orb = (HBRUSH)SelectObject(mem, rb);
+        HPEN np = (HPEN)SelectObject(mem, GetStockObject(NULL_PEN));
+        Ellipse(mem, 16, mid - 5, 26, mid + 5);
+        SelectObject(mem, np); SelectObject(mem, orb);
+        DeleteObject(rb);
+
+        /* waveform */
+        int left = 36, right = w - 44;
+        int n = WAVE_N, bw = (right - left) / n;
+        if (bw < 2) bw = 2;
+        for (int i = 0; i < n; i++) {
+            int v = g_wave[i];
+            int bh = 3 + v * (h - 16) / 100;
+            int bx = left + i * bw;
+            RECT br = { bx, mid - bh / 2, bx + bw - 2, mid + bh / 2 };
+            HBRUSH wb = CreateSolidBrush(RGB(90, 200, 150));
+            FillRect(mem, &br, wb);
+            DeleteObject(wb);
         }
+
+        /* stop button (rounded red square) at right */
+        int sz = 20, sx = w - 16 - sz, sy = (h - sz) / 2;
+        RECT sr = { sx, sy, sx + sz, sy + sz };
+        fill_round(mem, &sr, 6, RGB(235, 70, 70));
+        g_stopRect = sr;
+    } else if (st == ST_TRANSCRIBING) {
+        /* spinner: 8 dots around center, brightness rotating */
+        int cx = w / 2, cy = mid, R = 10;
+        for (int i = 0; i < 8; i++) {
+            double ang = i * 6.2831853 / 8.0;
+            int dx = cx + (int)(R * cos(ang));
+            int dy = cy + (int)(R * sin(ang));
+            int k = (i - g_animPhase) % 8; if (k < 0) k += 8;
+            int b = 60 + (255 - 60) * (7 - k) / 7;
+            HBRUSH db = CreateSolidBrush(RGB(b, b, b));
+            HBRUSH odb = (HBRUSH)SelectObject(mem, db);
+            HPEN np = (HPEN)SelectObject(mem, GetStockObject(NULL_PEN));
+            Ellipse(mem, dx - 2, dy - 2, dx + 2, dy + 2);
+            SelectObject(mem, np); SelectObject(mem, odb);
+            DeleteObject(db);
+        }
+    } else if (g_barEmpty) {
+        /* brief "no speech": flat dim dashes */
+        HBRUSH db = CreateSolidBrush(RGB(120, 100, 60));
+        for (int i = 0; i < 3; i++) {
+            int cx = w / 2 - 14 + i * 14;
+            RECT dr = { cx - 5, mid - 1, cx + 5, mid + 1 };
+            FillRect(mem, &dr, db);
+        }
+        DeleteObject(db);
+    } else {
+        /* idle: minimal dim baseline dots */
+        HBRUSH db = CreateSolidBrush(RGB(70, 70, 78));
+        for (int i = 0; i < 3; i++) {
+            int cx = w / 2 - 14 + i * 14;
+            Ellipse(mem, cx - 2, mid - 2, cx + 2, mid + 2);
+            RECT dr = { cx - 2, mid - 2, cx + 2, mid + 2 };
+            FillRect(mem, &dr, db);
+        }
+        DeleteObject(db);
     }
-    SelectObject(mem, of);
 
     BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
@@ -149,11 +207,46 @@ static void bar_paint(HWND hwnd)
     EndPaint(hwnd, &ps);
 }
 
+static void set_clipboard_wide(const wchar_t *w)
+{
+    size_t chars = wcslen(w) + 1;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, chars * sizeof(wchar_t));
+    if (!hg) return;
+    void *dst = GlobalLock(hg);
+    if (!dst) { GlobalFree(hg); return; }
+    memcpy(dst, w, chars * sizeof(wchar_t));
+    GlobalUnlock(hg);
+    if (!OpenClipboard(NULL)) { GlobalFree(hg); return; }
+    EmptyClipboard();
+    SetClipboardData(CF_UNICODETEXT, hg);
+    CloseClipboard();
+}
+
+static void bar_copy_last(void)
+{
+    char *t = transcribe_read_last_text();
+    if (!t || !t[0]) { free(t); return; }
+    wchar_t *w = utf8_to_wide(t);
+    free(t);
+    if (w) { set_clipboard_wide(w); free(w); }
+}
+
+static void bar_open_audio(void)
+{
+    if (GetFileAttributesW(g_app.wavPath) != INVALID_FILE_ATTRIBUTES)
+        ShellExecuteW(NULL, L"open", g_app.wavPath, NULL, NULL, SW_SHOWNORMAL);
+}
+
 static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+        case WM_LBUTTONDOWN: {
+            POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (!IsRectEmpty(&g_stopRect) && PtInRect(&g_stopRect, pt))
+                app_toggle(); /* click stop while recording -> stop + transcribe */
+            return 0;
+        }
         case WM_PAINT: bar_paint(hwnd); return 0;
-        case WM_NCHITTEST: return HTTRANSPARENT; /* click-through */
         case WM_ERASEBKGND: return 1;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -168,6 +261,11 @@ void ui_apply_bar(void)
     } else {
         ShowWindow(g_app.hwndBar, SW_HIDE);
     }
+}
+
+void ui_signal_empty(void)
+{
+    if (g_app.hwndMain) PostMessageW(g_app.hwndMain, WM_XH_EMPTY, 0, 0);
 }
 
 /* ---------- tray ---------- */
@@ -189,6 +287,11 @@ static void show_tray_menu(HWND hwnd)
     int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
     AppendMenuW(m, MF_STRING, IDM_TOGGLE,
                 st == ST_RECORDING ? L"Stop && transcribe" : L"Start dictation");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    int hasLast = transcribe_last_wav_kb() >= 0;
+    AppendMenuW(m, MF_STRING | (hasLast ? 0 : MF_GRAYED), IDM_RETRY, L"Retry last recording");
+    AppendMenuW(m, MF_STRING | (hasLast ? 0 : MF_GRAYED), IDM_COPYLAST, L"Copy last transcription");
+    AppendMenuW(m, MF_STRING | (hasLast ? 0 : MF_GRAYED), IDM_OPENAUDIO, L"Open last audio");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_app.cfg.show_bar ? MF_CHECKED : 0), IDM_SHOWBAR, L"Floating bar");
     AppendMenuW(m, MF_STRING | (autostart_is_enabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
@@ -344,17 +447,47 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_TIMER:
             if (wp == XH_TIMER_PENDING_STOP) ptt_pending_stop_fire();
+            else if (wp == XH_TIMER_EMPTY) {
+                KillTimer(hwnd, XH_TIMER_EMPTY);
+                g_barEmpty = 0;
+                if (g_app.hwndBar) InvalidateRect(g_app.hwndBar, NULL, FALSE);
+            } else if (wp == XH_TIMER_ANIM) {
+                int st = (int)InterlockedCompareExchange(&g_app.state, 0, 0);
+                if (st == ST_RECORDING)
+                    wave_push((int)InterlockedCompareExchange(&g_app.level, 0, 0));
+                else if (st == ST_TRANSCRIBING)
+                    g_animPhase++;
+                if (g_app.cfg.show_bar && g_app.hwndBar)
+                    InvalidateRect(g_app.hwndBar, NULL, FALSE);
+            }
             return 0;
 
-        case WM_XH_STATE:
+        case WM_XH_STATE: {
+            int st = (int)wp;
+            if (st != ST_IDLE) g_barEmpty = 0; /* a new take supersedes "no speech" */
+            if (st == ST_RECORDING) {
+                wave_clear(); g_animPhase = 0;
+                SetTimer(hwnd, XH_TIMER_ANIM, 50, NULL);
+            } else if (st == ST_TRANSCRIBING) {
+                g_animPhase = 0;
+                SetTimer(hwnd, XH_TIMER_ANIM, 90, NULL);
+            } else {
+                KillTimer(hwnd, XH_TIMER_ANIM);
+            }
             tray_update();
             if (g_app.cfg.show_bar && g_app.hwndBar)
                 InvalidateRect(g_app.hwndBar, NULL, FALSE);
             return 0;
+        }
 
-        case WM_XH_LEVEL:
+        case WM_XH_EMPTY:
+            g_barEmpty = 1;
             if (g_app.cfg.show_bar && g_app.hwndBar)
                 InvalidateRect(g_app.hwndBar, NULL, FALSE);
+            SetTimer(hwnd, XH_TIMER_EMPTY, 1500, NULL);
+            return 0;
+
+        case WM_XH_LEVEL:
             return 0;
 
         case WM_XH_CONFIG:
@@ -386,6 +519,9 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     config_load(); ui_apply_hotkey(); ui_apply_bar(); tray_update();
                     break;
                 case IDM_OPENCONFIG: system_open_config_dir(); break;
+                case IDM_RETRY: transcribe_retry_last(); break;
+                case IDM_COPYLAST: bar_copy_last(); break;
+                case IDM_OPENAUDIO: bar_open_audio(); break;
                 case IDM_QUIT: DestroyWindow(hwnd); break;
             }
             return 0;
@@ -400,10 +536,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 int ui_init(HINSTANCE hInst)
 {
     g_app.hInst = hInst;
-
-    g_font = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    wave_clear();
 
     g_iconIdle = make_dot_icon(RGB(150,150,158));
     g_iconRec  = make_dot_icon(RGB(235,70,70));
@@ -429,12 +562,11 @@ int ui_init(HINSTANCE hInst)
     RegisterClassExW(&bc);
 
     g_app.hwndBar = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         XH_BAR_CLASS, L"xhisperBar", WS_POPUP,
         0, 0, BAR_W, BAR_H, NULL, NULL, hInst, NULL);
-    if (g_app.hwndBar) {
-        SetLayeredWindowAttributes(g_app.hwndBar, 0, 235, LWA_ALPHA);
-    }
+    if (g_app.hwndBar)
+        SetLayeredWindowAttributes(g_app.hwndBar, 0, 240, LWA_ALPHA);
 
     /* tray */
     memset(&g_nid, 0, sizeof(g_nid));
@@ -459,5 +591,4 @@ void ui_shutdown(void)
     if (g_iconIdle) DestroyIcon(g_iconIdle);
     if (g_iconRec)  DestroyIcon(g_iconRec);
     if (g_iconBusy) DestroyIcon(g_iconBusy);
-    if (g_font) DeleteObject(g_font);
 }
