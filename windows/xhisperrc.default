@@ -1,0 +1,38 @@
+# xhisper for Windows configuration
+# This is a reference copy. The live file is created on first run at:
+#   %APPDATA%\xhisper\xhisperrc
+# Edit that file and save; changes are picked up automatically (hot reload).
+# Format is 'key : value'. Lines starting with # are ignored.
+
+# Transcription backend: elevenlabs | groq
+transcribe-backend : elevenlabs
+
+# ElevenLabs Scribe language (ISO-639-3, e.g. eng, ell). Empty = auto-detect.
+elevenlabs-language-code :
+
+# Split recordings longer than this many seconds into parallel API calls (0 = off).
+elevenlabs-chunk-threshold : 60
+
+# Give up on a transcription request after this many seconds.
+transcribe-timeout : 120
+
+# Peak level (dBFS) below which a recording is treated as silence.
+silence-threshold : -50
+
+# Capture device name substring to prefer (empty = system default input).
+recording-target :
+
+# Global toggle hotkey. Mods: ctrl alt shift win. Key: a-z 0-9 f1-f24 space etc.
+hotkey : ctrl+alt+space
+
+# Typing method: unicode (SendInput, recommended) | paste (clipboard Ctrl+V).
+typing-mode : unicode
+
+# Delay in ms between injected characters (unicode mode). 0 = fastest.
+type-char-delay : 0
+
+# Extra delay in ms before typing the result (lets focus settle).
+post-transcribe-delay : 0
+
+# Show the floating status bar: 1 | 0
+show-bar : 1
